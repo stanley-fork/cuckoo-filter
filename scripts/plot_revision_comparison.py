@@ -157,9 +157,11 @@ def draw_throughput(ax, series, exponent: int, ylim: float, show_legend: bool) -
     ax.set_title(f"{mib:.0f} MiB filter ({fit})", fontsize=12, fontweight="bold", pad=8)
 
     if show_legend:
+        # One row fits in the headroom above the tallest bar label; a column would cover labels.
         ax.legend(
             handles=[Patch(label=name, **bar_style(operation, TEXT)) for operation, name in OPERATIONS],
-            loc="upper left",
+            loc="upper center",
+            ncol=len(OPERATIONS),
             fontsize=9.5,
             frameon=True,
             facecolor="white",
