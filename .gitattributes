@@ -1,0 +1,2 @@
+# Patches must keep the line endings of the files they modify (NVBench ships CRLF sources).
+*.patch -text
