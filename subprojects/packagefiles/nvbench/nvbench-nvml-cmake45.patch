@@ -1,0 +1,11 @@
+diff --git a/cmake/NVBenchNVML.cmake b/cmake/NVBenchNVML.cmake
+index 2413b73..26a7390 100644
+--- a/cmake/NVBenchNVML.cmake
++++ b/cmake/NVBenchNVML.cmake
+@@ -4,4 +4,5 @@ if (NOT TARGET CUDA::toolkit)
+   find_package(CUDAToolkit REQUIRED)
+ endif()
+ 
+-add_library(nvbench::nvml ALIAS CUDA::nvml)
++add_library(nvbench::nvml INTERFACE IMPORTED)
++target_link_libraries(nvbench::nvml INTERFACE CUDA::nvml)

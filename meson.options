@@ -18,3 +18,10 @@ option(
     value: 'auto',
     description: 'Build examples for the library',
 )
+
+option(
+    'driver_library_dir',
+    type: 'string',
+    value: '',
+    description: 'Directory holding the real libcuda.so and libnvidia-ml.so, for toolkits that only ship stubs; empty lets CMake search',
+)

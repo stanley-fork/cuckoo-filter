@@ -5,6 +5,31 @@ cmake = import('cmake')
 
 cuco_dep = subproject('cuco').get_variable('cuco_dep')
 
+nvbench_opts = cmake.subproject_options()
+# NVCC cannot use the GNU dialect inferred from imported C++ target options.
+nvbench_opts.set_override_option('cuda_std', 'c++17')
+nvbench_opts.add_cmake_defines(
+    {
+        'CMAKE_CXX_STANDARD': '20',
+        'CCCL_DIR': meson.project_source_root() / 'subprojects/cccl/lib/cmake/cccl',
+        'CMAKE_PROJECT_NVBench_INCLUDE': meson.project_source_root() / 'subprojects/packagefiles/nvbench/cccl.cmake',
+    },
+)
+# CMake's CUDAToolkit falls back to the toolkit's stub libcuda and libnvidia-ml when the toolkit
+# has no real driver, and Meson then records the stub directory as an RPATH that shadows the
+# driver at run time. driver_library_dir names the real driver libraries instead.
+driver_library_dir = get_option('driver_library_dir')
+if driver_library_dir != ''
+    nvbench_opts.add_cmake_defines(
+        {
+            'CUDA_cuda_driver_LIBRARY': driver_library_dir / 'libcuda.so',
+            'CUDA_nvml_LIBRARY': driver_library_dir / 'libnvidia-ml.so',
+        },
+    )
+endif
+nvbench_cmake = cmake.subproject('nvbench', options: nvbench_opts)
+nvbench_deps = [nvbench_cmake.dependency('nvbench'), nvbench_cmake.dependency('nvbench.main')]
+
 bght_opts = cmake.subproject_options()
 bght_opts.add_cmake_defines(
     {
@@ -165,6 +190,24 @@ executable(
     cuda_args: cuda_args + ['-w'],
     install: false,
 )
+
+# One source measured against the pinned baseline revision of this library, the working tree,
+# and the cuCollections blocked Bloom filter.
+revision_comparisons = {
+    'baseline': {'deps': [subproject('cuckoogpu-baseline').get_variable('cuckoogpu_dep')]},
+    'current': {'deps': [cuckoogpu_dep]},
+    'gbbf': {'deps': [cuco_dep], 'extra_args': ['-DBENCH_GBBF']},
+}
+
+foreach name, config : revision_comparisons
+    executable(
+        'revision-comparison-' + name,
+        'revision_comparison.cu',
+        dependencies: config['deps'] + [cccl_dep] + nvbench_deps,
+        cuda_args: cuda_args + config.get('extra_args', []),
+        install: false,
+    )
+endforeach
 
 kmc_api_dep = subproject('kmc').get_variable('kmc_api_dep')
 
