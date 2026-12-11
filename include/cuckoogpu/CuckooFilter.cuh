@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cooperative_groups.h>
 #include <thrust/device_vector.h>
 #include <algorithm>
 #include <bit>
@@ -199,7 +200,7 @@ __device__ inline uint32_t runRankBits(uint32_t numRegions) {
  * @brief Hashes keys and scatters region-local tags into their region's slots. Sets *overflow if
  * any region runs out of capacity. Fills `placement` unless its pointers are null.
  */
-template <typename Config>
+template <typename Config, bool HighBins = false>
 __global__ void regionScatterKernel(
     const typename Config::KeyType* keys,
     size_t n,
@@ -237,6 +238,100 @@ __global__ void gatherBitmapKernel(
     const uint32_t* overflow,
     bool* output,
     size_t n
+);
+
+/// Keys per block in `subScatterStagedKernel`: 1024 keys (4/thread) uses ~5.5 KiB SMEM so
+/// 2 blocks/SM (512 threads + 11 KiB SMEM) backfill the idle resources alongside shardSmemKernel.
+inline constexpr uint32_t subScatterTileSize = 1024;
+
+/// Threads per block of `shardSmemKernel`. 1024 threads/block gives 67% occupancy (32 warps/SM)
+/// even when a 64–90 KiB shard limits residency to one block per SM.
+inline constexpr uint32_t shardThreads = 1024;
+
+/// Maximum keys per SMEM insert wave inside one 64 KiB shard (< 65535 so packed 16-bit
+/// per-bucket counters can never overflow across halves during Phase 1/2 atomicAdd).
+inline constexpr uint32_t shardMaxWaveKeys = 32768;
+
+/// Maximum entries buffered in the per-shard SMEM eviction queue before chunked fallback.
+inline constexpr uint32_t shardMaxEvictQueue = 2048;
+
+/// Dynamic shared memory bytes needed by `shardSmemKernel` for any 64 KiB shard config.
+template <typename Config, RegionOp Op>
+inline constexpr size_t shardSmemBytes = []() -> size_t {
+    if constexpr (Op != RegionOp::Insert || !Config::AltBucketPolicy::supportsSmemShards) {
+        return 65536;
+    } else {
+        constexpr size_t shardBuckets = Config::AltBucketPolicy::localShardBuckets;
+        constexpr size_t shardSlots = shardBuckets * Config::bucketSize;
+        constexpr size_t slotCountBytes =
+            shardBuckets <= 2048 ? shardBuckets * sizeof(uint32_t)
+                                 : ((shardBuckets + 1) / 2) * sizeof(uint32_t);
+        constexpr size_t overflowBytes = ((shardSlots + 31) / 32) * sizeof(uint32_t);
+        constexpr size_t placedBytes = (shardMaxWaveKeys / 32) * sizeof(uint32_t);
+        constexpr size_t evictQueueBytes = shardMaxEvictQueue * sizeof(uint16_t);
+        return 65536 + slotCountBytes + overflowBytes + placedBytes + evictQueueBytes;
+    }
+}();
+
+template <typename Config, uint32_t NumShards, uint32_t Threads, uint32_t TileKeys>
+__global__ void directShardScatterKernel(
+    const typename Config::KeyType* keys,
+    size_t n,
+    size_t numBuckets,
+    uint32_t shardBits,
+    uint32_t shardCap,
+    uint32_t* shardCounts,
+    typename Filter<Config>::RegionTagType* shardTags,
+    uint32_t* overflow
+);
+
+template <typename Config, bool WithResults>
+__global__ void subScatterStagedKernel(
+    const typename Filter<Config>::RegionTagType* tags,
+    const uint32_t* regionCounts,
+    RegionLayout layout,
+    uint32_t rStart,
+    uint32_t tilesPerRegion,
+    uint32_t numSub,
+    uint32_t shardBits,
+    uint32_t shardCap,
+    uint32_t regionSubCap,
+    typename Filter<Config>::RegionTagType* subTags,
+    uint16_t* subKeyRun,
+    uint32_t* subRunSlot,
+    uint32_t* shardCounts,
+    uint32_t* overflow
+);
+
+template <typename Config, RegionOp Op>
+__global__ void shardSmemKernel(
+    const typename Filter<Config>::RegionTagType* subTags,
+    const uint32_t* regionCounts,
+    RegionLayout layout,
+    uint32_t rStart,
+    uint32_t numSub,
+    uint32_t subBits,
+    uint32_t shardBits,
+    uint32_t shardCap,
+    uint32_t regionSubCap,
+    const uint32_t* shardCounts,
+    uint32_t* subResults,
+    bool filterEmpty,
+    Filter<Config>* filter
+);
+
+template <typename Config>
+__global__ void subGatherKernel(
+    const uint16_t* subKeyRun,
+    const uint32_t* subRunSlot,
+    const uint32_t* subResults,
+    const uint32_t* regionCounts,
+    RegionLayout layout,
+    uint32_t rStart,
+    uint32_t tilesPerRegion,
+    uint32_t numSub,
+    uint32_t regionSubCap,
+    uint32_t* results
 );
 
 }  // namespace detail
@@ -419,6 +514,22 @@ struct Filter {
                                  : "memory");
                 }
             }
+
+            __device__ __forceinline__ WordType fetchAnd(WordType mask) const {
+                WordType old;
+                if constexpr (sizeof(WordType) == 8) {
+                    asm volatile("atom.relaxed.gpu.global.and.b64 %0, [%1], %2;"
+                                 : "=l"(old)
+                                 : "l"(ptr), "l"(mask)
+                                 : "memory");
+                } else {
+                    asm volatile("atom.relaxed.gpu.global.and.b32 %0, [%1], %2;"
+                                 : "=r"(old)
+                                 : "l"(ptr), "r"(mask)
+                                 : "memory");
+                }
+                return old;
+            }
         };
 
         __device__ __forceinline__ WordRef word(size_t idx) {
@@ -437,19 +548,24 @@ struct Filter {
             return cleared | (static_cast<WordType>(newTag) << shift);
         }
 
-        /// Fingerprint bits of every slot in a word.
-        static constexpr WordType fpLanes =
-            detail::replicateTag<TagType, WordType>(static_cast<TagType>(fpMask));
+        /// High (overflow) bit of every slot in a word.
+        static constexpr WordType highBits =
+            detail::replicateTag<TagType, WordType>(static_cast<TagType>(TagType(1) << (bitsPerTag - 1)));
+
+        /// Low bit of every slot in a word.
+        static constexpr WordType laneOnes =
+            detail::replicateTag<TagType, WordType>(static_cast<TagType>(1));
 
         /// Marks slots whose fingerprint is zero (empty), ignoring overflow bits.
+        /// Setting each lane's MSB prevents cross-lane borrows when subtracting 1.
         __host__ __device__ __forceinline__ static constexpr WordType fpZeroMask(WordType v) {
-            return detail::getZeroMask<TagType, WordType>(v & fpLanes);
+            return ~((v | highBits) - laneOnes) & highBits;
         }
 
         /**
          * Overflow mask: a tag with fingerprint `fp` that leaves this bucket for its other
-         * candidate (or skips it) sets this bit first. Lookups that miss here only need the
-         * other bucket if it is set. Bits are only cleared by `clear()`.
+         * candidate (or skips it) sets this bit first. Lookups and deletes that miss here only
+         * need the other bucket if it is set. Bits are only cleared by `clear()`.
          */
         __host__ __device__ static constexpr size_t overflowWord(TagType fp) {
             return (fp & (bucketSize - 1)) / tagsPerWord;
@@ -465,13 +581,12 @@ struct Filter {
         template <size_t N>
         __device__ __forceinline__ static bool
         checkWords(const WordType (&loaded)[N], WordType replicatedTag) {
+            WordType noMatch = highBits;
             _Pragma("unroll")
             for (size_t j = 0; j < N; ++j) {
-                if (fpZeroMask(loaded[j] ^ replicatedTag)) {
-                    return true;
-                }
+                noMatch &= ((loaded[j] ^ replicatedTag) | highBits) - laneOnes;
             }
-            return false;
+            return noMatch != highBits;
         }
 
         /// Ors this tag's overflow bit from the words loaded at [startIdx, startIdx + N).
@@ -591,9 +706,19 @@ struct Filter {
 
     size_t h_numOccupied = 0;   ///< Number of occupied buckets in the filter
     uint32_t h_overflow = 0;    ///< Host copy of the region-overflow flag
+    bool isCleanEmpty = true;   ///< True while table is guaranteed all-zero (since last clear())
     size_t l2CacheBytes = 0;    ///< L2 size of the device the filter lives on
+    size_t maxOptinSmemBytes = 0;  ///< Max opt-in dynamic shared memory per block on this device
+    uint32_t smCount = 1;       ///< Number of SMs on the device the filter lives on
     void* d_scratch{};          ///< Reusable device scratch for batch preprocessing
     size_t d_scratchBytes = 0;  ///< Size of d_scratch in bytes
+    cudaStream_t auxStream{};     ///< Low-priority stream for overlapping 2-stage sub-scatter
+    cudaStream_t shardStream{};   ///< High-priority stream so shard blocks schedule first
+    cudaStream_t gatherStream{};  ///< Low-priority stream for overlapping 2-stage sub-gather
+    cudaEvent_t scatterDoneEvent{};
+    cudaEvent_t subDoneEvents[3]{};
+    cudaEvent_t shardDoneEvents[3]{};
+    cudaEvent_t gatherDoneEvents[3]{};
     std::mutex scratchMutex;    ///< Serialises host calls that use d_scratch
     /// Device-memory copy of this object, passed to kernels instead of `this` so that device
     /// code reads `d_buckets` and `numBuckets` from GPU memory, not from host memory over the
@@ -603,6 +728,11 @@ struct Filter {
     template <typename H>
     static __host__ __device__ uint64_t hash64(const H& key) {
         return AltBucketPolicy::hash64(key);
+    }
+
+    static __host__ __device__ cuda::std::tuple<size_t, TagType>
+    getPrimaryBucketAndFP(const T& key, size_t numBuckets) {
+        return AltBucketPolicy::getPrimaryBucketAndFP(key, numBuckets);
     }
 
     static __host__ __device__ cuda::std::tuple<size_t, size_t, TagType, TagType>
@@ -664,12 +794,63 @@ struct Filter {
 
         int device = 0;
         int l2Bytes = 0;
+        int optinSmem = 0;
+        int numSMs = 1;
         CUCKOO_CUDA_CALL(cudaGetDevice(&device));
         CUCKOO_CUDA_CALL(cudaDeviceGetAttribute(&l2Bytes, cudaDevAttrL2CacheSize, device));
+        CUCKOO_CUDA_CALL(
+            cudaDeviceGetAttribute(&optinSmem, cudaDevAttrMaxSharedMemoryPerBlockOptin, device)
+        );
+        CUCKOO_CUDA_CALL(
+            cudaDeviceGetAttribute(&numSMs, cudaDevAttrMultiProcessorCount, device)
+        );
         l2CacheBytes = static_cast<size_t>(l2Bytes);
+        maxOptinSmemBytes = static_cast<size_t>(optinSmem);
+        smCount = static_cast<uint32_t>(std::max(1, numSMs));
         setSortedSharedMemory<detail::RegionOp::Contains>();
         setSortedSharedMemory<detail::RegionOp::Insert>();
         setSortedSharedMemory<detail::RegionOp::Delete>();
+        setShardSharedMemory<detail::RegionOp::Contains>();
+        setShardSharedMemory<detail::RegionOp::Insert>();
+        setShardSharedMemory<detail::RegionOp::Delete>();
+        if constexpr (supportsSmemShardConfig() && sizeof(RegionTagType) == 4) {
+            constexpr size_t smem2048 = (2048u * 2u + 1u + 8192u) * sizeof(uint32_t);
+            constexpr size_t smem4096 = (4096u * 2u + 1u + 16384u) * sizeof(uint32_t);
+            if (maxOptinSmemBytes >= smem2048 + 1024) {
+                CUCKOO_CUDA_CALL(cudaFuncSetAttribute(
+                    detail::directShardScatterKernel<Config, 2048u, 512u, 8192u>,
+                    cudaFuncAttributeMaxDynamicSharedMemorySize,
+                    static_cast<int>(smem2048)
+                ));
+            }
+            if (maxOptinSmemBytes >= smem4096 + 1024) {
+                CUCKOO_CUDA_CALL(cudaFuncSetAttribute(
+                    detail::directShardScatterKernel<Config, 4096u, 1024u, 16384u>,
+                    cudaFuncAttributeMaxDynamicSharedMemorySize,
+                    static_cast<int>(smem4096)
+                ));
+            }
+        }
+        int leastPriority = 0;
+        int greatestPriority = 0;
+        CUCKOO_CUDA_CALL(cudaDeviceGetStreamPriorityRange(&leastPriority, &greatestPriority));
+        CUCKOO_CUDA_CALL(
+            cudaStreamCreateWithPriority(&auxStream, cudaStreamNonBlocking, leastPriority)
+        );
+        CUCKOO_CUDA_CALL(
+            cudaStreamCreateWithPriority(&shardStream, cudaStreamNonBlocking, greatestPriority)
+        );
+        CUCKOO_CUDA_CALL(
+            cudaStreamCreateWithPriority(&gatherStream, cudaStreamNonBlocking, leastPriority)
+        );
+        CUCKOO_CUDA_CALL(cudaEventCreateWithFlags(&scatterDoneEvent, cudaEventDisableTiming));
+        for (int i = 0; i < 3; ++i) {
+            CUCKOO_CUDA_CALL(cudaEventCreateWithFlags(&subDoneEvents[i], cudaEventDisableTiming));
+            CUCKOO_CUDA_CALL(cudaEventCreateWithFlags(&shardDoneEvents[i], cudaEventDisableTiming));
+            CUCKOO_CUDA_CALL(
+                cudaEventCreateWithFlags(&gatherDoneEvents[i], cudaEventDisableTiming)
+            );
+        }
         CUCKOO_CUDA_CALL(cudaMalloc(&d_self, sizeof(Filter)));
         CUCKOO_CUDA_CALL(cudaMemcpy(d_self, this, sizeof(Filter), cudaMemcpyHostToDevice));
     }
@@ -685,6 +866,29 @@ struct Filter {
         }
         if (d_scratch) {
             CUCKOO_CUDA_CALL(cudaFree(d_scratch));
+        }
+        for (int i = 0; i < 3; ++i) {
+            if (subDoneEvents[i]) {
+                CUCKOO_CUDA_CALL(cudaEventDestroy(subDoneEvents[i]));
+            }
+            if (shardDoneEvents[i]) {
+                CUCKOO_CUDA_CALL(cudaEventDestroy(shardDoneEvents[i]));
+            }
+            if (gatherDoneEvents[i]) {
+                CUCKOO_CUDA_CALL(cudaEventDestroy(gatherDoneEvents[i]));
+            }
+        }
+        if (scatterDoneEvent) {
+            CUCKOO_CUDA_CALL(cudaEventDestroy(scatterDoneEvent));
+        }
+        if (auxStream) {
+            CUCKOO_CUDA_CALL(cudaStreamDestroy(auxStream));
+        }
+        if (shardStream) {
+            CUCKOO_CUDA_CALL(cudaStreamDestroy(shardStream));
+        }
+        if (gatherStream) {
+            CUCKOO_CUDA_CALL(cudaStreamDestroy(gatherStream));
         }
         if (d_self) {
             CUCKOO_CUDA_CALL(cudaFree(d_self));
@@ -723,8 +927,15 @@ struct Filter {
         bool* d_output = nullptr,
         cudaStream_t stream = {}
     ) {
-        if (usePartitioning(n) &&
-            applyByRegion<detail::RegionOp::Insert>(d_keys, n, d_output, stream)) {
+        if (n == 0) {
+            return syncOccupiedSlots(stream);
+        }
+        const bool wasCleanEmpty = isCleanEmpty;
+        isCleanEmpty = false;
+        if (usePartitioningForMutation(n) &&
+            applyByRegion<detail::RegionOp::Insert>(
+                d_keys, n, d_output, stream, wasCleanEmpty
+            )) {
             return syncOccupiedSlots(stream);
         }
 
@@ -749,21 +960,42 @@ struct Filter {
     };
 
     /**
-     * @brief log2 of the number of regions batches are grouped into: at least 256 regions, and
-     * enough that a bucket's index below its region fits next to its fingerprint in a
-     * RegionTagType.
+     * @brief log2 of the number of regions batches are grouped into.
+     *
+     * For mutations (Insert/Delete), when 64 KiB SMEM shards fit within `maxRegions` (up to
+     * 1024 shards = 64 MiB), scatter directly into shards in one pass. For read-only Contains
+     * (and larger filters), keep at least 256 coarse regions so Pass 1 stays at 3 blocks/SM.
      */
-    [[nodiscard]] size_t regionBits() const {
+    template <detail::RegionOp Op>
+    [[nodiscard]] size_t regionBitsForOp() const {
         constexpr size_t maxLocalBits = sizeof(RegionTagType) * 8 - bitsPerTag;
         const size_t bucketBits = bucketIndexBits();
+        if constexpr (supportsSmemShardConfig() && Op != detail::RegionOp::Contains) {
+            constexpr size_t shardBits = AltBucketPolicy::altBucketBits;
+            if (numBuckets > AltBucketPolicy::shardThresholdBuckets && bucketBits > shardBits &&
+                (bucketBits - shardBits) <=
+                    static_cast<size_t>(std::countr_zero(detail::maxRegions)) &&
+                maxOptinSmemBytes >= detail::shardSmemBytes<Config, Op> + 1024) {
+                return bucketBits - shardBits;
+            }
+        }
+        // Keep coarse regions <= 512 KiB where possible (up to 512 regions so regionScatter stays
+        // in the fast 3-block/SM path) so regionSortedKernel maintains high warp coalescing.
+        const size_t minRegionBits =
+            (Op == detail::RegionOp::Contains && sizeInBytes() > (size_t{128} << 20)) ? 9 : 8;
         return std::max<size_t>(
-            std::min<size_t>(8, bucketBits),
+            std::min<size_t>(minRegionBits, bucketBits),
             bucketBits > maxLocalBits ? bucketBits - maxLocalBits : 0
         );
     }
 
+    [[nodiscard]] size_t regionBits() const {
+        return regionBitsForOp<detail::RegionOp::Contains>();
+    }
+
+    template <detail::RegionOp Op = detail::RegionOp::Contains>
     [[nodiscard]] detail::RegionLayout regionLayout(size_t n) const {
-        const size_t bits = regionBits();
+        const size_t bits = regionBitsForOp<Op>();
         const size_t numRegions = size_t{1} << bits;
         // Hashing spreads keys evenly over regions, so 25% headroom plus one scatter tile absorbs
         // normal variance; heavily skewed batches overflow and take the unpartitioned path.
@@ -776,23 +1008,41 @@ struct Filter {
         };
     }
 
-    /**
-     * @brief Whether a batch should be grouped by primary-bucket region before processing.
-     *
-     * For filters larger than L2, random keys turn almost every bucket access into a DRAM access
-     * and every update into a write-back. Grouping keys by the top bits of their primary bucket
-     * makes consecutive work hit a small region of the table that stays in L2 (the alternate
-     * bucket is in the same 2^16-bucket block), so table traffic drops to roughly one pass. The
-     * grouping costs a few streaming passes over the batch, far less than the traffic it removes.
-     */
-    [[nodiscard]] bool usePartitioning(size_t n) const {
-        // Region decoding splits the bucket index into fixed-width bit fields.
-        if (!std::has_single_bit(numBuckets) || sizeInBytes() <= l2CacheBytes ||
-            n > UINT32_MAX / 2 || (size_t{1} << regionBits()) > detail::maxRegions) {
+    template <detail::RegionOp Op>
+    [[nodiscard]] bool usePartitioningBase(size_t n) const {
+        if (!std::has_single_bit(numBuckets) || n > UINT32_MAX / 2 ||
+            (size_t{1} << regionBitsForOp<Op>()) > detail::maxRegions) {
             return false;
         }
-        const auto layout = regionLayout(n);
+        const auto layout = regionLayout<Op>(n);
         return static_cast<size_t>(layout.numRegions) * layout.capacity <= UINT32_MAX;
+    }
+
+    /**
+     * @brief Whether a read-only batch should be grouped by primary-bucket region.
+     */
+    [[nodiscard]] bool usePartitioning(size_t n) const {
+        return sizeInBytes() > l2CacheBytes && usePartitioningBase<detail::RegionOp::Contains>(n);
+    }
+
+    /**
+     * @brief Whether a mutating batch (insert/delete) should be grouped by region/shard.
+     *
+     * Filters larger than half of L2 already thrash L2 during bulk mutations because streaming
+     * keys compete with random atomic bucket updates, so dense batches benefit from SMEM shards.
+     */
+    template <detail::RegionOp Op = detail::RegionOp::Insert>
+    [[nodiscard]] bool usePartitioningForMutation(size_t n) const {
+        if (sizeInBytes() > l2CacheBytes) {
+            return usePartitioningBase<Op>(n);
+        }
+        if constexpr (supportsSmemShardConfig()) {
+            if (n >= numBuckets && numBuckets > AltBucketPolicy::shardThresholdBuckets &&
+                maxOptinSmemBytes >= detail::shardSmemBytes<Config, Op> + 1024) {
+                return usePartitioningBase<Op>(n);
+            }
+        }
+        return false;
     }
 
     template <detail::RegionOp Op>
@@ -804,24 +1054,449 @@ struct Filter {
         ));
     }
 
+    template <detail::RegionOp Op>
+    void setShardSharedMemory() {
+        if constexpr (supportsSmemShardConfig()) {
+            if (maxOptinSmemBytes >= detail::shardSmemBytes<Config, Op> + 1024) {
+                CUCKOO_CUDA_CALL(cudaFuncSetAttribute(
+                    detail::shardSmemKernel<Config, Op>,
+                    cudaFuncAttributeMaxDynamicSharedMemorySize,
+                    static_cast<int>(detail::shardSmemBytes<Config, Op>)
+                ));
+            }
+        }
+    }
+
+    static constexpr bool supportsSmemShardConfig() {
+        return AltBucketPolicy::supportsSmemShards && Config::evictionPolicy == EvictionPolicy::BFS;
+    }
+
+    template <detail::RegionOp Op>
+    [[nodiscard]] bool canUseSmemShards(const detail::RegionLayout& layout) const {
+        if constexpr (!supportsSmemShardConfig()) {
+            return false;
+        } else {
+            constexpr uint32_t shardBits = static_cast<uint32_t>(AltBucketPolicy::altBucketBits);
+            if (numBuckets <= AltBucketPolicy::shardThresholdBuckets ||
+                maxOptinSmemBytes < detail::shardSmemBytes<Config, Op> + 1024 ||
+                layout.localBits < shardBits) {
+                return false;
+            }
+            const uint32_t subBits = layout.localBits - shardBits;
+            // Direct 1-stage shards (subBits == 0) and 2-stage L2 waves (subBits in 1..5)
+            // handle Insert and Delete; Contains stays in regionSortedKernel by default.
+            if constexpr (Op == detail::RegionOp::Contains) {
+                return false;
+            }
+            return subBits <= 5;
+        }
+    }
+
     /**
      * @brief Groups the batch by region and applies `Op` to it, writing per-key results to
      * `d_output` if non-null. Returns false, having changed nothing, if a region overflowed.
      */
     template <detail::RegionOp Op>
-    bool applyByRegion(const T* d_keys, size_t n, bool* d_output, cudaStream_t stream) {
+    bool applyByRegion(
+        const T* d_keys,
+        size_t n,
+        bool* d_output,
+        cudaStream_t stream,
+        bool wasCleanEmpty = false
+    ) {
         std::lock_guard<std::mutex> lock(scratchMutex);
-        const auto part = partitionByRegion(d_keys, n, d_output != nullptr, stream);
-        // The kernels below read the overflow flag themselves and do nothing if it is set, so the
-        // host checks it only once, after the stream finishes.
-        const uint32_t* overflow = part.counts + part.layout.numRegions;
-        constexpr uint32_t chunk = detail::sortedChunk<RegionTagType>;
-        detail::regionSortedKernel<Config, Op>
-            <<<part.layout.numRegions * SDIV(part.layout.capacity, chunk),
-               detail::sortedThreads,
-               detail::sortedSharedBytes<RegionTagType>,
-               stream>>>(part.tags, part.counts, part.layout, part.results, d_self);
-        if (d_output != nullptr) {
+        const bool withResults = d_output != nullptr;
+        auto aligned = [](size_t bytes) { return SDIV(bytes, 256) * 256; };
+
+        // Direct 1-stage scatter into 2048 or 4096 SMEM shards (128 MiB / 256 MiB filters)
+        // when no per-key output is needed, bypassing Stage-2 subScatter completely.
+        if constexpr (supportsSmemShardConfig() && Op != detail::RegionOp::Contains &&
+                      sizeof(RegionTagType) == 4) {
+            constexpr uint32_t directShardBits = static_cast<uint32_t>(AltBucketPolicy::altBucketBits);
+            const size_t totalShards = numBuckets >> directShardBits;
+            if (!withResults && (totalShards == 2048 || totalShards == 4096) &&
+                maxOptinSmemBytes >= detail::shardSmemBytes<Config, Op> + 1024) {
+                const size_t smemNeed =
+                    (totalShards == 2048 ? (2048u * 2u + 1u + 8192u) : (4096u * 2u + 1u + 16384u)) *
+                    sizeof(uint32_t);
+                const uint32_t tileKeys = totalShards == 2048 ? 8192u : 16384u;
+                const uint32_t directShardCap = static_cast<uint32_t>(
+                    SDIV(SDIV(n, totalShards) * 4 / 3 + 2048, 32) * 32
+                );
+                if (maxOptinSmemBytes >= smemNeed + 1024 &&
+                    totalShards * directShardCap <= UINT32_MAX) {
+                    const size_t tagBytes =
+                        aligned(totalShards * directShardCap * sizeof(RegionTagType));
+                    const size_t countBytes = aligned((totalShards + 1) * sizeof(uint32_t));
+                    char* base = static_cast<char*>(scratch(tagBytes + countBytes, stream));
+                    auto* dTags = reinterpret_cast<RegionTagType*>(base);
+                    auto* dCounts = reinterpret_cast<uint32_t*>(base + tagBytes);
+                    uint32_t* dOverflow = dCounts + totalShards;
+
+                    CUCKOO_CUDA_CALL(
+                        cudaMemsetAsync(dCounts, 0, (totalShards + 1) * sizeof(uint32_t), stream)
+                    );
+                    if (totalShards == 2048) {
+                        detail::directShardScatterKernel<Config, 2048u, 512u, 8192u>
+                            <<<SDIV(n, tileKeys), 512, smemNeed, stream>>>(
+                                d_keys, n, numBuckets, directShardBits, directShardCap, dCounts,
+                                dTags, dOverflow
+                            );
+                    } else {
+                        detail::directShardScatterKernel<Config, 4096u, 1024u, 16384u>
+                            <<<SDIV(n, tileKeys), 1024, smemNeed, stream>>>(
+                                d_keys, n, numBuckets, directShardBits, directShardCap, dCounts,
+                                dTags, dOverflow
+                            );
+                    }
+                    const detail::RegionLayout directLayout{
+                        directShardBits,
+                        static_cast<uint32_t>(totalShards),
+                        directShardCap,
+                    };
+                    detail::shardSmemKernel<Config, Op>
+                        <<<static_cast<uint32_t>(totalShards),
+                           detail::shardThreads,
+                           detail::shardSmemBytes<Config, Op>,
+                           stream>>>(
+                            dTags,
+                            dCounts,
+                            directLayout,
+                            0u,
+                            1u,
+                            0u,
+                            directShardBits,
+                            directShardCap,
+                            directShardCap,
+                            dCounts,
+                            nullptr,
+                            wasCleanEmpty,
+                            d_self
+                        );
+                    CUCKOO_CUDA_CALL(cudaMemcpyAsync(
+                        &h_overflow, dOverflow, sizeof(uint32_t), cudaMemcpyDeviceToHost, stream
+                    ));
+                    CUCKOO_CUDA_CALL(cudaStreamSynchronize(stream));
+                    return h_overflow == 0;
+                }
+            }
+        }
+
+        const auto layout = regionLayout<Op>(n);
+        const bool useShards = canUseSmemShards<Op>(layout);
+
+        uint32_t numSub = 1;
+        uint32_t subBits = 0;
+        uint32_t shardBits = 0;
+        uint32_t shardCap = 0;
+        uint32_t regionSubCap = 0;
+        uint32_t waveRegions = 0;
+        size_t subTagsBytes = 0;
+        size_t subKeyRunBytes = 0;
+        size_t subRunSlotBytes = 0;
+        size_t subResultsBytes = 0;
+        size_t shardCountsBytes = 0;
+        size_t extraBytes = 0;
+
+        if constexpr (supportsSmemShardConfig()) {
+            if (useShards) {
+                shardBits = static_cast<uint32_t>(AltBucketPolicy::altBucketBits);
+                subBits = layout.localBits - shardBits;
+                numSub = 1u << subBits;
+                if (subBits > 0) {
+                    const size_t totalShards = static_cast<size_t>(layout.numRegions) * numSub;
+                    const size_t expectedPerShard = SDIV(n, totalShards);
+                    shardCap = static_cast<uint32_t>(
+                        SDIV(expectedPerShard * 4 / 3 + 2048, 32) * 32
+                    );
+                    shardCap = std::min(shardCap, layout.capacity);
+                    regionSubCap = shardCap * numSub;
+                    const uint32_t tilesPerRegion =
+                        SDIV(layout.capacity, detail::subScatterTileSize);
+
+                    // Multi-buffered L2 waves: size each ring buffer so every wave saturates
+                    // the SMs while staying comfortably inside L2 alongside bucket traffic.
+                    const uint32_t maxRingBufs = withResults ? 3u : 2u;
+                    const size_t expectedPerRegion = SDIV(n, layout.numRegions);
+                    const size_t perRegionActiveBytes =
+                        (withResults ? expectedPerRegion : static_cast<size_t>(regionSubCap)) *
+                            sizeof(RegionTagType) +
+                        (withResults
+                             ? expectedPerRegion * sizeof(uint16_t) +
+                                   static_cast<size_t>(tilesPerRegion) * numSub * sizeof(uint32_t) +
+                                   SDIV(expectedPerRegion, 32) * sizeof(uint32_t)
+                             : 0);
+                    const size_t l2FracNum = withResults ? 7 : 3;
+                    const size_t l2FracDen = withResults ? 8 : 4;
+                    const size_t perBufL2Budget = std::max<size_t>(
+                        (l2CacheBytes * l2FracNum / l2FracDen) / maxRingBufs,
+                        perRegionActiveBytes
+                    );
+                    const uint32_t maxByL2 = static_cast<uint32_t>(std::clamp<size_t>(
+                        perBufL2Budget / std::max<size_t>(1, perRegionActiveBytes),
+                        1,
+                        layout.numRegions
+                    ));
+                    waveRegions = maxByL2;
+                    double bestEff = -1.0;
+                    for (uint32_t cand = 1; cand <= maxByL2; ++cand) {
+                        const uint32_t blocks = cand * numSub;
+                        const uint32_t waves = SDIV(blocks, smCount);
+                        const double eff = static_cast<double>(blocks) / (waves * smCount);
+                        if (eff > bestEff + 0.03 || (eff >= bestEff - 0.03 && cand > waveRegions)) {
+                            bestEff = eff;
+                            waveRegions = cand;
+                        }
+                    }
+
+                    const uint32_t totalWaves = SDIV(layout.numRegions, waveRegions);
+                    const uint32_t numBufs = std::min(totalWaves, maxRingBufs);
+                    subTagsBytes = aligned(
+                        static_cast<size_t>(waveRegions) * regionSubCap * sizeof(RegionTagType)
+                    );
+                    subKeyRunBytes = withResults
+                                         ? aligned(
+                                               static_cast<size_t>(waveRegions) * layout.capacity *
+                                               sizeof(uint16_t)
+                                           )
+                                         : 0;
+                    subRunSlotBytes =
+                        withResults
+                            ? aligned(
+                                  static_cast<size_t>(waveRegions) * tilesPerRegion * numSub *
+                                  sizeof(uint32_t)
+                              )
+                            : 0;
+                    subResultsBytes = withResults
+                                          ? aligned(
+                                                static_cast<size_t>(waveRegions) *
+                                                (regionSubCap / 32u) * sizeof(uint32_t)
+                                            )
+                                          : 0;
+                    shardCountsBytes =
+                        aligned(static_cast<size_t>(layout.numRegions) * numSub * sizeof(uint32_t));
+                    extraBytes = numBufs * (subTagsBytes + subKeyRunBytes + subRunSlotBytes +
+                                            subResultsBytes) +
+                                 shardCountsBytes;
+                }
+            }
+        }
+
+        char* extraBase = nullptr;
+        const auto part =
+            partitionByRegion<Op>(d_keys, n, withResults, stream, extraBytes, &extraBase);
+        uint32_t* overflow = part.counts + part.layout.numRegions;
+
+        if constexpr (supportsSmemShardConfig()) {
+            if (useShards) {
+                if (subBits == 0) {
+                    detail::shardSmemKernel<Config, Op>
+                        <<<part.layout.numRegions,
+                           detail::shardThreads,
+                           detail::shardSmemBytes<Config, Op>,
+                           stream>>>(
+                            part.tags,
+                            part.counts,
+                            part.layout,
+                            0u,
+                            1u,
+                            0u,
+                            shardBits,
+                            part.layout.capacity,
+                            part.layout.capacity,
+                            part.counts,
+                            part.results,
+                            wasCleanEmpty,
+                            d_self
+                        );
+                } else {
+                    const uint32_t maxRingBufs = withResults ? 3u : 2u;
+                    const uint32_t totalWaves = SDIV(part.layout.numRegions, waveRegions);
+                    const uint32_t numBufs = std::min(totalWaves, maxRingBufs);
+                    const size_t bufStride =
+                        subTagsBytes + subKeyRunBytes + subRunSlotBytes + subResultsBytes;
+                    RegionTagType* subTagsBuf[3];
+                    uint16_t* subKeyRunBuf[3];
+                    uint32_t* subRunSlotBuf[3];
+                    uint32_t* subResultsBuf[3];
+                    for (uint32_t b = 0; b < 3u; ++b) {
+                        char* const slot = extraBase + (b < numBufs ? b * bufStride : 0);
+                        subTagsBuf[b] = reinterpret_cast<RegionTagType*>(slot);
+                        subKeyRunBuf[b] = withResults
+                                              ? reinterpret_cast<uint16_t*>(slot + subTagsBytes)
+                                              : nullptr;
+                        subRunSlotBuf[b] =
+                            withResults
+                                ? reinterpret_cast<uint32_t*>(slot + subTagsBytes + subKeyRunBytes)
+                                : nullptr;
+                        subResultsBuf[b] = withResults
+                                               ? reinterpret_cast<uint32_t*>(
+                                                     slot + subTagsBytes + subKeyRunBytes +
+                                                     subRunSlotBytes
+                                                 )
+                                               : nullptr;
+                    }
+                    auto* shardCountsAll = reinterpret_cast<uint32_t*>(
+                        extraBase + numBufs * bufStride
+                    );
+                    CUCKOO_CUDA_CALL(cudaMemsetAsync(
+                        shardCountsAll,
+                        0,
+                        static_cast<size_t>(part.layout.numRegions) * numSub * sizeof(uint32_t),
+                        stream
+                    ));
+
+                    const uint32_t tilesPerRegion =
+                        SDIV(part.layout.capacity, detail::subScatterTileSize);
+
+                    const bool overlapStreams = (numBufs >= 2u);
+                    const cudaStream_t scatterStream = overlapStreams ? auxStream : stream;
+                    const cudaStream_t execStream = overlapStreams ? shardStream : stream;
+                    const cudaStream_t gathStream = overlapStreams ? gatherStream : stream;
+                    if (overlapStreams) {
+                        CUCKOO_CUDA_CALL(cudaEventRecord(scatterDoneEvent, stream));
+                        CUCKOO_CUDA_CALL(cudaStreamWaitEvent(auxStream, scatterDoneEvent, 0));
+                        CUCKOO_CUDA_CALL(cudaStreamWaitEvent(shardStream, scatterDoneEvent, 0));
+                        if (withResults) {
+                            CUCKOO_CUDA_CALL(
+                                cudaStreamWaitEvent(gatherStream, scatterDoneEvent, 0)
+                            );
+                        }
+                    }
+
+                    uint32_t waveIdx = 0;
+                    for (uint32_t rStart = 0; rStart < part.layout.numRegions;
+                         rStart += waveRegions, ++waveIdx) {
+                        const uint32_t w = std::min(waveRegions, part.layout.numRegions - rStart);
+                        const uint32_t buf = waveIdx % numBufs;
+                        uint32_t* const waveShardCounts =
+                            shardCountsAll + static_cast<size_t>(rStart) * numSub;
+
+                        if (overlapStreams && waveIdx >= numBufs) {
+                            CUCKOO_CUDA_CALL(cudaStreamWaitEvent(
+                                auxStream,
+                                withResults ? gatherDoneEvents[buf] : shardDoneEvents[buf],
+                                0
+                            ));
+                        }
+                        if (withResults) {
+                            detail::subScatterStagedKernel<Config, true>
+                                <<<w * tilesPerRegion, 256, 0, scatterStream>>>(
+                                    part.tags,
+                                    part.counts,
+                                    part.layout,
+                                    rStart,
+                                    tilesPerRegion,
+                                    numSub,
+                                    shardBits,
+                                    shardCap,
+                                    regionSubCap,
+                                    subTagsBuf[buf],
+                                    subKeyRunBuf[buf],
+                                    subRunSlotBuf[buf],
+                                    waveShardCounts,
+                                    overflow
+                                );
+                        } else {
+                            detail::subScatterStagedKernel<Config, false>
+                                <<<w * tilesPerRegion, 256, 0, scatterStream>>>(
+                                    part.tags,
+                                    part.counts,
+                                    part.layout,
+                                    rStart,
+                                    tilesPerRegion,
+                                    numSub,
+                                    shardBits,
+                                    shardCap,
+                                    regionSubCap,
+                                    subTagsBuf[buf],
+                                    nullptr,
+                                    nullptr,
+                                    waveShardCounts,
+                                    overflow
+                                );
+                        }
+                        if (overlapStreams) {
+                            CUCKOO_CUDA_CALL(cudaEventRecord(subDoneEvents[buf], auxStream));
+                            CUCKOO_CUDA_CALL(
+                                cudaStreamWaitEvent(execStream, subDoneEvents[buf], 0)
+                            );
+                        }
+                        detail::shardSmemKernel<Config, Op>
+                            <<<w * numSub,
+                               detail::shardThreads,
+                               detail::shardSmemBytes<Config, Op>,
+                               execStream>>>(
+                                subTagsBuf[buf],
+                                part.counts,
+                                part.layout,
+                                rStart,
+                                numSub,
+                                subBits,
+                                shardBits,
+                                shardCap,
+                                regionSubCap,
+                                waveShardCounts,
+                                subResultsBuf[buf],
+                                wasCleanEmpty,
+                                d_self
+                            );
+                        if (overlapStreams) {
+                            CUCKOO_CUDA_CALL(cudaEventRecord(shardDoneEvents[buf], execStream));
+                        }
+                        if (withResults) {
+                            if (overlapStreams) {
+                                CUCKOO_CUDA_CALL(
+                                    cudaStreamWaitEvent(gathStream, shardDoneEvents[buf], 0)
+                                );
+                            }
+                            detail::subGatherKernel<Config>
+                                <<<w * tilesPerRegion, 128, 0, gathStream>>>(
+                                    subKeyRunBuf[buf],
+                                    subRunSlotBuf[buf],
+                                    subResultsBuf[buf],
+                                    part.counts,
+                                    part.layout,
+                                    rStart,
+                                    tilesPerRegion,
+                                    numSub,
+                                    regionSubCap,
+                                    part.results
+                                );
+                            if (overlapStreams) {
+                                CUCKOO_CUDA_CALL(
+                                    cudaEventRecord(gatherDoneEvents[buf], gathStream)
+                                );
+                            }
+                        }
+                    }
+                    if (overlapStreams && waveIdx > 0u) {
+                        const uint32_t lastBuf = (waveIdx - 1u) % numBufs;
+                        CUCKOO_CUDA_CALL(cudaStreamWaitEvent(
+                            stream,
+                            withResults ? gatherDoneEvents[lastBuf] : shardDoneEvents[lastBuf],
+                            0
+                        ));
+                    }
+                }
+            } else {
+                constexpr uint32_t chunk = detail::sortedChunk<RegionTagType>;
+                detail::regionSortedKernel<Config, Op>
+                    <<<part.layout.numRegions * SDIV(part.layout.capacity, chunk),
+                       detail::sortedThreads,
+                       detail::sortedSharedBytes<RegionTagType>,
+                       stream>>>(part.tags, part.counts, part.layout, part.results, d_self);
+            }
+        } else {
+            constexpr uint32_t chunk = detail::sortedChunk<RegionTagType>;
+            detail::regionSortedKernel<Config, Op>
+                <<<part.layout.numRegions * SDIV(part.layout.capacity, chunk),
+                   detail::sortedThreads,
+                   detail::sortedSharedBytes<RegionTagType>,
+                   stream>>>(part.tags, part.counts, part.layout, part.results, d_self);
+        }
+
+        if (withResults) {
             constexpr size_t tile = blockSize * detail::partitionItemsPerThread;
             const uint32_t numRegions = part.layout.numRegions;
             detail::gatherBitmapKernel<Config>
@@ -840,15 +1515,17 @@ struct Filter {
 
     /**
      * @brief Hashes `d_keys` and scatters them into fixed-capacity regions by primary bucket.
-     *
-     * With `withResults`, also records where each key went and allocates the result bitmap. If a
-     * region overflowed, the scatter sets `counts[layout.numRegions]`, and kernels consuming the
-     * partition must check it. Results live in the filter's scratch buffer, so the caller must
-     * hold scratchMutex until the stream has consumed them.
      */
-    RegionPartition
-    partitionByRegion(const T* d_keys, size_t n, bool withResults, cudaStream_t stream) {
-        const auto layout = regionLayout(n);
+    template <detail::RegionOp Op = detail::RegionOp::Contains>
+    RegionPartition partitionByRegion(
+        const T* d_keys,
+        size_t n,
+        bool withResults,
+        cudaStream_t stream,
+        size_t extraBytes = 0,
+        char** extraOut = nullptr
+    ) {
+        const auto layout = regionLayout<Op>(n);
         const size_t slots = static_cast<size_t>(layout.numRegions) * layout.capacity;
 
         auto aligned = [](size_t bytes) { return SDIV(bytes, 256) * 256; };
@@ -859,10 +1536,12 @@ struct Filter {
         const size_t keyRunBytes = withResults ? aligned(n * sizeof(uint16_t)) : 0;
         const size_t runSlotBytes = withResults ? aligned(tileBins * sizeof(uint32_t)) : 0;
         const size_t resultBytes = withResults ? aligned(SDIV(slots, 32) * sizeof(uint32_t)) : 0;
+        const size_t partBytes = tagBytes + countBytes + keyRunBytes + runSlotBytes + resultBytes;
 
-        char* base = static_cast<char*>(
-            scratch(tagBytes + countBytes + keyRunBytes + runSlotBytes + resultBytes, stream)
-        );
+        char* base = static_cast<char*>(scratch(partBytes + extraBytes, stream));
+        if (extraOut != nullptr) {
+            *extraOut = base + partBytes;
+        }
         char* const keyRun = base + tagBytes + countBytes;
         char* const runSlot = keyRun + keyRunBytes;
         char* const results = runSlot + runSlotBytes;
@@ -882,10 +1561,17 @@ struct Filter {
         CUCKOO_CUDA_CALL(
             cudaMemsetAsync(part.counts, 0, (layout.numRegions + 1) * sizeof(uint32_t), stream)
         );
-        detail::regionScatterKernel<Config>
-            <<<SDIV(n, tile), blockSize, 3 * layout.numRegions * sizeof(uint32_t), stream>>>(
-                d_keys, n, numBuckets, layout, part.counts, part.tags, part.placement, d_overflow
-            );
+        if (layout.numRegions > 512) {
+            detail::regionScatterKernel<Config, true>
+                <<<SDIV(n, tile), blockSize, 3 * layout.numRegions * sizeof(uint32_t), stream>>>(
+                    d_keys, n, numBuckets, layout, part.counts, part.tags, part.placement, d_overflow
+                );
+        } else {
+            detail::regionScatterKernel<Config, false>
+                <<<SDIV(n, tile), blockSize, 3 * layout.numRegions * sizeof(uint32_t), stream>>>(
+                    d_keys, n, numBuckets, layout, part.counts, part.tags, part.placement, d_overflow
+                );
+        }
         return part;
     }
 
@@ -933,6 +1619,9 @@ struct Filter {
         bool* d_output = nullptr,
         cudaStream_t stream = {}
     ) {
+        if (n > 0) {
+            isCleanEmpty = false;
+        }
         size_t numBlocks = SDIV(n, blockSize);
         detail::insertKernel<Config>
             <<<numBlocks, blockSize, 0, stream>>>(d_keys, d_output, n, d_self, d_evictionAttempts);
@@ -958,6 +1647,9 @@ struct Filter {
         bool* d_output = nullptr,
         cudaStream_t stream = {}
     ) {
+        if (n > 0) {
+            isCleanEmpty = false;
+        }
         PackedTagType* d_packedTags;
 
         CUCKOO_CUDA_CALL(cudaMallocAsync(&d_packedTags, n * sizeof(PackedTagType), stream));
@@ -1022,6 +1714,9 @@ struct Filter {
         bool* d_output = nullptr,
         cudaStream_t stream = {}
     ) {
+        if (n > 0) {
+            isCleanEmpty = false;
+        }
         PackedTagType* d_packedTags;
 
         CUCKOO_CUDA_CALL(cudaMallocAsync(&d_packedTags, n * sizeof(PackedTagType), stream));
@@ -1078,12 +1773,15 @@ struct Filter {
      * @param stream CUDA stream to use for the operation.
      */
     void containsMany(const T* d_keys, const size_t n, bool* d_output, cudaStream_t stream = {}) {
-        size_t numBlocks = SDIV(n, blockSize);
+        if (n == 0) {
+            return;
+        }
         if (usePartitioning(n) &&
             applyByRegion<detail::RegionOp::Contains>(d_keys, n, d_output, stream)) {
             return;
         }
 
+        size_t numBlocks = SDIV(n, blockSize);
         detail::containsKernel<Config>
             <<<numBlocks, blockSize, 0, stream>>>(d_keys, d_output, n, d_self);
 
@@ -1110,11 +1808,11 @@ struct Filter {
         if (n == 0) {
             return syncOccupiedSlots(stream);
         }
-        size_t numBlocks = SDIV(n, blockSize);
-        if (n >= numBuckets && usePartitioning(n) &&
+        if (n >= numBuckets && usePartitioningForMutation<detail::RegionOp::Delete>(n) &&
             applyByRegion<detail::RegionOp::Delete>(d_keys, n, d_output, stream)) {
             return syncOccupiedSlots(stream);
         }
+        size_t numBlocks = SDIV(n, blockSize);
         detail::deleteKernel<Config>
             <<<numBlocks, blockSize, 0, stream>>>(d_keys, d_output, n, d_self);
 
@@ -1425,6 +2123,7 @@ struct Filter {
         CUCKOO_CUDA_CALL(cudaMemset(d_numEvictions, 0, sizeof(cuda::std::atomic<size_t>)));
 #endif
         h_numOccupied = 0;
+        isCleanEmpty = true;
     }
 
     /**
@@ -1589,20 +2288,33 @@ struct Filter {
         Bucket& bucket,
         size_t startWord,
         typename Bucket::WordType replicated,
-        TryWord tryWord
+        TryWord tryWord,
+        TagType overflowTag = 0,
+        bool* overflowOut = nullptr
     ) {
         using WordType = typename Bucket::WordType;
 #if __CUDA_ARCH__ >= 1000 && !defined(CUCKOO_FILTER_DISABLE_256BIT_LOADS)
-        constexpr bool wide = sizeof(Bucket) == 32 && sizeof(WordType) == 8;
+        constexpr bool wide256 = sizeof(Bucket) == 32 && sizeof(WordType) == 8;
+        constexpr bool wide128 = false;
 #else
-        constexpr bool wide = false;
+        constexpr bool wide256 = false;
+        constexpr bool wide128 = sizeof(Bucket) == 32 && sizeof(WordType) == 8;
 #endif
-        if constexpr (wide) {
-            // Snapshot one sector. Every write still validates its word by CAS.
+        if constexpr (wide256 || wide128) {
+            // Snapshot one 32-byte sector. Every write still validates its word by CAS.
             WordType words[Bucket::wordCount];
-            asm volatile("ld.relaxed.gpu.global.v4.b64 {%0, %1, %2, %3}, [%4];"
-                         : "=l"(words[0]), "=l"(words[1]), "=l"(words[2]), "=l"(words[3])
-                         : "l"(&bucket.packedTags[0]));
+            if constexpr (wide256) {
+                asm volatile("ld.relaxed.gpu.global.v4.b64 {%0, %1, %2, %3}, [%4];"
+                             : "=l"(words[0]), "=l"(words[1]), "=l"(words[2]), "=l"(words[3])
+                             : "l"(&bucket.packedTags[0]));
+            } else {
+                asm volatile("ld.relaxed.gpu.global.v2.b64 {%0, %1}, [%2];"
+                             : "=l"(words[0]), "=l"(words[1])
+                             : "l"(&bucket.packedTags[0]));
+                asm volatile("ld.relaxed.gpu.global.v2.b64 {%0, %1}, [%2];"
+                             : "=l"(words[2]), "=l"(words[3])
+                             : "l"(&bucket.packedTags[2]));
+            }
             uint32_t matches = 0;
             _Pragma("unroll")
             for (uint32_t k = 0; k < Bucket::wordCount; ++k) {
@@ -1625,11 +2337,17 @@ struct Filter {
                 }
                 matches &= matches - 1;
             }
+            Bucket::noteOverflow(words, 0, overflowTag, overflowOut);
         } else {
             for (size_t i = 0; i < Bucket::wordCount; ++i) {
                 const size_t idx = (startWord + i) & (Bucket::wordCount - 1);
-                if (tryWord(idx, bucket.word(idx).load(cuda::memory_order_relaxed))) {
+                const WordType w = bucket.word(idx).load(cuda::memory_order_relaxed);
+                if (tryWord(idx, w)) {
                     return true;
+                }
+                if (overflowOut != nullptr) {
+                    const WordType one[1] = {w};
+                    Bucket::noteOverflow(one, idx, overflowTag, overflowOut);
                 }
             }
         }
@@ -1637,7 +2355,7 @@ struct Filter {
     }
 
     /** Removes one matching fingerprint without updating the occupancy counter. */
-    __device__ bool tryRemoveAtBucket(size_t bucketIdx, TagType tag) {
+    __device__ bool tryRemoveAtBucket(size_t bucketIdx, TagType tag, bool* overflow = nullptr) {
         Bucket& bucket = d_buckets[bucketIdx];
 
         const uint32_t startSlot = tag & (bucketSize - 1);
@@ -1646,6 +2364,100 @@ struct Filter {
         using WordType = typename Bucket::WordType;
 
         const auto replicated = detail::replicateTag<TagType, WordType>(tag);
+#ifndef CUCKOO_FILTER_COUNT_DELETE_CAS
+        // Lock-free single-site atomicAnd removal: during deleteMany, slots only transition from
+        // tag -> 0 (preserving overflow MSBs), so clearing the matching tag bits with atomicAnd
+        // and verifying the returned old slot value equals `tag` eliminates CAS retry loops and
+        // false contention between sibling slots in the same word. All array indexing stays
+        // compile-time constant so NVCC keeps zero local-memory stack spills.
+        if constexpr (Bucket::wordCount <= 8) {
+            WordType firstMask = 0;
+            size_t firstWord = 0;
+            uint32_t matchWordBits = 0u;
+            bool ovFound = false;
+            const size_t ovW = Bucket::overflowWord(tag);
+            const WordType ovBit = Bucket::overflowBit(tag);
+
+            auto inspectWord = [&](size_t w, WordType val) {
+                const WordType m = Bucket::fpZeroMask(val ^ replicated);
+                if (m != 0) {
+                    matchWordBits |= 1u << w;
+                    if (firstMask == 0) {
+                        firstMask = m;
+                        firstWord = w;
+                    }
+                }
+                if (overflow != nullptr && w == ovW && (val & ovBit) != 0) {
+                    ovFound = true;
+                }
+            };
+
+            if constexpr (sizeof(Bucket) >= sizeof(uint4) && (sizeof(Bucket) % sizeof(uint4) == 0)) {
+                constexpr size_t vecs = sizeof(Bucket) / sizeof(uint4);
+                const auto* const gVec = reinterpret_cast<const uint4*>(bucket.packedTags);
+                _Pragma("unroll")
+                for (size_t vi = 0; vi < vecs; ++vi) {
+                    const uint4 v = gVec[vi];
+                    if constexpr (sizeof(WordType) == 8) {
+                        inspectWord(vi * 2, (static_cast<uint64_t>(v.y) << 32) | v.x);
+                        inspectWord(vi * 2 + 1, (static_cast<uint64_t>(v.w) << 32) | v.z);
+                    } else {
+                        inspectWord(vi * 4 + 0, v.x);
+                        inspectWord(vi * 4 + 1, v.y);
+                        inspectWord(vi * 4 + 2, v.z);
+                        inspectWord(vi * 4 + 3, v.w);
+                    }
+                }
+            } else {
+                _Pragma("unroll")
+                for (size_t w = 0; w < Bucket::wordCount; ++w) {
+                    inspectWord(w, bucket.word(w).load(cuda::memory_order_relaxed));
+                }
+            }
+
+            if (firstMask != 0) {
+                auto firstBit = [](WordType m) -> uint32_t {
+                    if constexpr (sizeof(WordType) == 4) {
+                        return static_cast<uint32_t>(__ffs(static_cast<int>(m)) - 1);
+                    } else {
+                        return static_cast<uint32_t>(__ffsll(static_cast<long long>(m)) - 1);
+                    }
+                };
+                auto clearSlot = [&](size_t wIdx, uint32_t bitPos) -> bool {
+                    const uint32_t tagIdx = bitPos / bitsPerTag;
+                    const uint32_t shift = tagIdx * bitsPerTag;
+                    const WordType clearMask = ~(static_cast<WordType>(fpMask) << shift);
+                    const WordType old = bucket.word(wIdx).fetchAnd(clearMask);
+                    return static_cast<TagType>((old >> shift) & fpMask) == tag;
+                };
+
+                const uint32_t bit0 = firstBit(firstMask);
+                if (clearSlot(firstWord, bit0)) {
+                    return true;
+                }
+                // Rare duplicate-fp race on the exact same slot: re-check remaining matching words.
+                uint32_t remWords = matchWordBits;
+                while (remWords != 0u) {
+                    const size_t w = static_cast<size_t>(__ffs(remWords) - 1);
+                    remWords &= remWords - 1u;
+                    WordType cur = bucket.word(w).load(cuda::memory_order_relaxed);
+                    WordType rem = Bucket::fpZeroMask(cur ^ replicated);
+                    while (rem != 0) {
+                        const uint32_t b = firstBit(rem);
+                        rem &= ~(WordType(1) << b);
+                        if (clearSlot(w, b)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+
+            if (overflow != nullptr) {
+                *overflow = ovFound;
+            }
+            return false;
+        }
+#endif
         auto tryWord = [&](size_t currIdx, WordType expected) {
             while (const auto matchMask = Bucket::fpZeroMask(expected ^ replicated)) {
                 // Find position of first matching tag
@@ -1677,7 +2489,7 @@ struct Filter {
             }
             return false;
         };
-        return scanBucket(bucket, startWord, replicated, tryWord);
+        return scanBucket(bucket, startWord, replicated, tryWord, tag, overflow);
     }
 
     /**
@@ -1764,7 +2576,13 @@ struct Filter {
 #endif
 
             if (evictedFp != EMPTY) {
-                markOverflow(currentBucket, evictedFp);
+                if constexpr (AltBucketPolicy::usesChoiceBit) {
+                    if (AltBucketPolicy::getChoiceBit(evictedFp) == 0) {
+                        markOverflow(currentBucket, evictedFp);
+                    }
+                } else {
+                    markOverflow(currentBucket, evictedFp);
+                }
             }
             auto [altBucket, newFp] =
                 getAlternateBucketWithNewFp(currentBucket, evictedFp, numBuckets);
@@ -1856,7 +2674,13 @@ struct Filter {
 #endif
 
             evictions++;
-            markOverflow(currentBucket, evictedFp);
+            if constexpr (AltBucketPolicy::usesChoiceBit) {
+                if (AltBucketPolicy::getChoiceBit(evictedFp) == 0) {
+                    markOverflow(currentBucket, evictedFp);
+                }
+            } else {
+                markOverflow(currentBucket, evictedFp);
+            }
             auto [altBucket, altFp] =
                 getAlternateBucketWithNewFp(currentBucket, evictedFp, numBuckets);
             if (tryInsertAtBucket(altBucket, altFp)) {
@@ -1864,6 +2688,146 @@ struct Filter {
             }
             currentBucket = altBucket;
             currentFp = altFp;
+        }
+
+        return false;
+    }
+
+    /// Fast read-only check for whether a bucket currently has any empty slot.
+    __device__ __forceinline__ bool bucketHasEmptySlot(size_t bucketIdx) const {
+        using WordType = typename Bucket::WordType;
+        const Bucket& bucket = d_buckets[bucketIdx];
+#if __CUDA_ARCH__ >= 1000 && !defined(CUCKOO_FILTER_DISABLE_256BIT_LOADS)
+        if constexpr (sizeof(Bucket) == 32 && sizeof(WordType) == 8) {
+            WordType w[4];
+            asm volatile("ld.relaxed.gpu.global.v4.b64 {%0, %1, %2, %3}, [%4];"
+                         : "=l"(w[0]), "=l"(w[1]), "=l"(w[2]), "=l"(w[3])
+                         : "l"(&bucket.packedTags[0]));
+            return Bucket::checkWords(w, WordType{0});
+        }
+#endif
+        if constexpr (sizeof(Bucket) == 32 && sizeof(WordType) == 8) {
+            WordType w[4];
+            asm volatile("ld.relaxed.gpu.global.v2.b64 {%0, %1}, [%2];"
+                         : "=l"(w[0]), "=l"(w[1])
+                         : "l"(&bucket.packedTags[0]));
+            asm volatile("ld.relaxed.gpu.global.v2.b64 {%0, %1}, [%2];"
+                         : "=l"(w[2]), "=l"(w[3])
+                         : "l"(&bucket.packedTags[2]));
+            return Bucket::checkWords(w, WordType{0});
+        }
+        for (size_t i = 0; i < Bucket::wordCount; ++i) {
+            const WordType v = const_cast<Bucket&>(bucket).word(i).load(cuda::memory_order_relaxed);
+            if (Bucket::fpZeroMask(v) != 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * @brief 16-lane half-warp cooperative BFS eviction for bucketSize == 16.
+     *
+     * All 16 lanes in the half-warp inspect all 16 slots of `currentBucket` and their alternate
+     * buckets in parallel, doubling the BFS branching factor (8 -> 16) and eliminating warp tail
+     * divergence. Only lane 0 of the half-warp mutates memory via CAS swap.
+     */
+    __device__ bool insertWithEvictionBFSCoop16(
+        TagType fp,
+        size_t startBucket,
+        uint32_t lane16,
+        uint32_t halfMask,
+        uint32_t halfShift
+    ) {
+        static_assert(bucketSize == 16, "insertWithEvictionBFSCoop16 requires bucketSize == 16");
+        using WordType = typename Bucket::WordType;
+
+        TagType currentFp = fp;
+        size_t currentBucket = startBucket;
+
+        for (size_t evictions = 0; evictions < maxEvictions; ++evictions) {
+            Bucket& bucket = d_buckets[currentBucket];
+            const size_t myWordIdx = lane16 / Bucket::tagsPerWord;
+            const size_t myTagIdx = lane16 & (Bucket::tagsPerWord - 1);
+
+            const WordType packed = bucket.word(myWordIdx).load(cuda::memory_order_relaxed);
+            const TagType candidateFp = bucket.extractTag(packed, myTagIdx);
+
+            const uint32_t emptyBits =
+                __ballot_sync(halfMask, candidateFp == EMPTY) >> halfShift;
+            if (emptyBits != 0) {
+                int inserted = 0;
+                if (lane16 == 0) {
+                    inserted = tryInsertAtBucket(currentBucket, currentFp) ? 1 : 0;
+                }
+                if (__shfl_sync(halfMask, inserted, halfShift)) {
+                    return true;
+                }
+            }
+
+            bool hasRoom = false;
+            if (candidateFp != EMPTY) {
+                auto [altBucket, altFp] =
+                    getAlternateBucketWithNewFp(currentBucket, candidateFp, numBuckets);
+                hasRoom = bucketHasEmptySlot(altBucket);
+            }
+            const uint32_t roomBits = (__ballot_sync(halfMask, hasRoom) >> halfShift) & 0xffffu;
+
+            uint32_t victimSlot;
+            if (roomBits != 0) {
+                const uint32_t rot = (static_cast<uint32_t>(currentFp) + evictions) & 15u;
+                const uint32_t rotated = ((roomBits | (roomBits << 16)) >> rot) & 0xffffu;
+                victimSlot = (rot + static_cast<uint32_t>(__ffs(rotated) - 1)) & 15u;
+            } else {
+                victimSlot =
+                    (static_cast<uint32_t>(currentFp) + (evictions + 1) * 0x9E3779B1u) & 15u;
+            }
+
+            int done = 0;
+            size_t nextBucket = 0;
+            uint32_t nextFpU32 = 0;
+            if (lane16 == 0) {
+                const size_t evictWord = victimSlot / Bucket::tagsPerWord;
+                const size_t evictTagIdx = victimSlot & (Bucket::tagsPerWord - 1);
+                WordType expected = bucket.word(evictWord).load(cuda::memory_order_relaxed);
+                WordType desired;
+                TagType evictedFp;
+                do {
+                    evictedFp = bucket.extractTag(expected, evictTagIdx);
+                    desired = bucket.replaceTag(expected, evictTagIdx, currentFp);
+                } while (!bucket.word(evictWord).compare_exchange_strong(
+                    expected, desired, cuda::memory_order_relaxed, cuda::memory_order_relaxed
+                ));
+
+                if (evictedFp == EMPTY) {
+                    done = 1;
+                } else {
+#ifdef CUCKOO_FILTER_COUNT_EVICTIONS
+                    d_numEvictions->fetch_add(1, cuda::memory_order_relaxed);
+#endif
+                    if constexpr (AltBucketPolicy::usesChoiceBit) {
+                        if (AltBucketPolicy::getChoiceBit(evictedFp) == 0) {
+                            markOverflow(currentBucket, evictedFp);
+                        }
+                    } else {
+                        markOverflow(currentBucket, evictedFp);
+                    }
+                    auto [altBucket, altFp] =
+                        getAlternateBucketWithNewFp(currentBucket, evictedFp, numBuckets);
+                    if (tryInsertAtBucket(altBucket, altFp)) {
+                        done = 1;
+                    } else {
+                        nextBucket = altBucket;
+                        nextFpU32 = static_cast<uint32_t>(altFp);
+                    }
+                }
+            }
+
+            if (__shfl_sync(halfMask, done, halfShift)) {
+                return true;
+            }
+            currentBucket = __shfl_sync(halfMask, nextBucket, halfShift);
+            currentFp = static_cast<TagType>(__shfl_sync(halfMask, nextFpU32, halfShift));
         }
 
         return false;
@@ -1880,8 +2844,12 @@ struct Filter {
      * reached).
      */
     __device__ bool insert(const T& key, uint32_t* evictionAttempts = nullptr) {
-        auto [i1, i2, fp1, fp2] = getCandidateBucketsAndFPs(key, numBuckets);
-        return insertCandidates(i1, i2, fp1, fp2, evictionAttempts);
+        auto [i1, fp1] = getPrimaryBucketAndFP(key, numBuckets);
+        if (tryInsertAtBucket(i1, fp1)) {
+            return true;
+        }
+        auto [i2, fp2] = getAlternateBucketWithNewFp(i1, fp1, numBuckets);
+        return insertOutsidePrimary(i1, i2, fp1, fp2, evictionAttempts);
     }
 
     /**
@@ -1955,12 +2923,17 @@ struct Filter {
      * @return true if the key is found, false otherwise.
      */
     __device__ bool contains(const T& key) const {
-        auto [i1, i2, fp1, fp2] = getCandidateBucketsAndFPs(key, numBuckets);
+        auto [i1, fp1] = getPrimaryBucketAndFP(key, numBuckets);
 
-        // fp1 is for bucket i1, fp2 is for bucket i2
-        // For non-choice-bit policies, fp1 == fp2
         bool overflow = false;
-        return d_buckets[i1].contains(fp1, &overflow) || (overflow && d_buckets[i2].contains(fp2));
+        if (d_buckets[i1].contains(fp1, &overflow)) {
+            return true;
+        }
+        if (!overflow) {
+            return false;
+        }
+        auto [i2, fp2] = getAlternateBucketWithNewFp(i1, fp1, numBuckets);
+        return d_buckets[i2].contains(fp2);
     }
 
     /**
@@ -1970,11 +2943,17 @@ struct Filter {
      * @return true if the key was found and removed, false otherwise.
      */
     __device__ bool remove(const T& key) {
-        auto [i1, i2, fp1, fp2] = getCandidateBucketsAndFPs(key, numBuckets);
+        auto [i1, fp1] = getPrimaryBucketAndFP(key, numBuckets);
 
-        // fp1 is for bucket i1, fp2 is for bucket i2
-        // For non-choice-bit policies, fp1 == fp2
-        return tryRemoveAtBucket(i1, fp1) || tryRemoveAtBucket(i2, fp2);
+        bool overflow = false;
+        if (tryRemoveAtBucket(i1, fp1, &overflow)) {
+            return true;
+        }
+        if (!overflow) {
+            return false;
+        }
+        auto [i2, fp2] = getAlternateBucketWithNewFp(i1, fp1, numBuckets);
+        return tryRemoveAtBucket(i2, fp2);
     }
 };
 
@@ -2076,7 +3055,7 @@ __global__ void computePackedTagsKernel(
     constexpr size_t bitsPerTag = Config::bitsPerTag;
 
     typename Config::KeyType key = keys[idx];
-    auto [i1, i2, fp1, fp2] = FilterType::getCandidateBucketsAndFPs(key, numBuckets);
+    auto [i1, fp1] = FilterType::getPrimaryBucketAndFP(key, numBuckets);
 
     packedTags[idx] =
         (static_cast<PackedTagType>(i1) << bitsPerTag) | static_cast<PackedTagType>(fp1);
@@ -2130,9 +3109,10 @@ __global__ void insertKernelSorted(
 }
 
 // Bins are sized by the launch's region count and each key's region and rank share a register;
-// the staged tile limits the kernel to three blocks per SM.
-template <typename Config>
-__global__ void __launch_bounds__(Config::blockSize, 768 / Config::blockSize) regionScatterKernel(
+// Sub-warp per-bin flushing keeps SMEM compact so even 1024-region launches fit 3 blocks/SM.
+template <typename Config, bool HighBins>
+__global__ void __launch_bounds__(Config::blockSize, 768 / Config::blockSize)
+regionScatterKernel(
     const typename Config::KeyType* keys,
     size_t n,
     size_t numBuckets,
@@ -2142,6 +3122,7 @@ __global__ void __launch_bounds__(Config::blockSize, 768 / Config::blockSize) re
     KeyPlacement placement,
     uint32_t* overflow
 ) {
+    using KeyType = typename Config::KeyType;
     using RegionTagType = typename Filter<Config>::RegionTagType;
     constexpr uint32_t blockSize = Config::blockSize;
     constexpr uint32_t tileSize = blockSize * partitionItemsPerThread;
@@ -2156,31 +3137,55 @@ __global__ void __launch_bounds__(Config::blockSize, 768 / Config::blockSize) re
     uint32_t* const binStart = binShared + numRegions;
     uint32_t* const regionBase = binShared + 2 * numRegions;
     __shared__ RegionTagType staged[tileSize];
-    __shared__ uint16_t stagedBin[tileSize];
     __shared__ typename BlockScan::TempStorage scanStorage;
 
     static_assert(tileSize <= 1u << 16, "ranks share a register with the region");
+    static_assert(partitionItemsPerThread % 2 == 0, "vectorized loads require even items/thread");
     for (uint32_t b = threadIdx.x; b < numRegions; b += blockSize) {
         binCount[b] = 0;
     }
     __syncthreads();
 
-    // Rank every key within its region for this tile.
+    // Rank every key within its region for this tile, using 128-bit coalesced key loads when
+    // full-tile aligned (8-byte keys: 2 per ulonglong2).
     const size_t base = static_cast<size_t>(blockIdx.x) * tileSize;
     const size_t localMask = (size_t{1} << layout.localBits) - 1;
+    const bool fullTileVec = (base + tileSize <= n) && (sizeof(KeyType) == 8) &&
+                             ((reinterpret_cast<uintptr_t>(keys) & 15u) == 0u);
     RegionTagType tag[partitionItemsPerThread];
     // Region in the high half, rank within the tile's run in the low half.
     uint32_t binRank[partitionItemsPerThread];
-    _Pragma("unroll")
-    for (uint32_t k = 0; k < partitionItemsPerThread; ++k) {
-        const size_t i = base + k * blockSize + threadIdx.x;
-        if (i < n) {
-            auto [i1, i2, fp1, fp2] =
-                Filter<Config>::getCandidateBucketsAndFPs(keys[i], numBuckets);
-            tag[k] = (static_cast<RegionTagType>(i1 & localMask) << Config::bitsPerTag) |
-                     static_cast<RegionTagType>(fp1);
-            const auto b = static_cast<uint32_t>(i1 >> layout.localBits);
-            binRank[k] = b << 16 | atomicAdd(&binCount[b], 1u);
+    if (fullTileVec) {
+        const auto* const vKeys = reinterpret_cast<const ulonglong2*>(keys + base);
+        _Pragma("unroll")
+        for (uint32_t p = 0; p < partitionItemsPerThread / 2; ++p) {
+            const ulonglong2 kv = vKeys[p * blockSize + threadIdx.x];
+            const KeyType k0 = static_cast<KeyType>(kv.x);
+            const KeyType k1 = static_cast<KeyType>(kv.y);
+
+            auto [i1_0, fp1_0] = Filter<Config>::getPrimaryBucketAndFP(k0, numBuckets);
+            tag[2 * p] = (static_cast<RegionTagType>(i1_0 & localMask) << Config::bitsPerTag) |
+                         static_cast<RegionTagType>(fp1_0);
+            const auto b0 = static_cast<uint32_t>(i1_0 >> layout.localBits);
+            binRank[2 * p] = (b0 << 16) | atomicAdd(&binCount[b0], 1u);
+
+            auto [i1_1, fp1_1] = Filter<Config>::getPrimaryBucketAndFP(k1, numBuckets);
+            tag[2 * p + 1] = (static_cast<RegionTagType>(i1_1 & localMask) << Config::bitsPerTag) |
+                             static_cast<RegionTagType>(fp1_1);
+            const auto b1 = static_cast<uint32_t>(i1_1 >> layout.localBits);
+            binRank[2 * p + 1] = (b1 << 16) | atomicAdd(&binCount[b1], 1u);
+        }
+    } else {
+        _Pragma("unroll")
+        for (uint32_t k = 0; k < partitionItemsPerThread; ++k) {
+            const size_t i = base + k * blockSize + threadIdx.x;
+            if (i < n) {
+                auto [i1, fp1] = Filter<Config>::getPrimaryBucketAndFP(keys[i], numBuckets);
+                tag[k] = (static_cast<RegionTagType>(i1 & localMask) << Config::bitsPerTag) |
+                         static_cast<RegionTagType>(fp1);
+                const auto b = static_cast<uint32_t>(i1 >> layout.localBits);
+                binRank[k] = (b << 16) | atomicAdd(&binCount[b], 1u);
+            }
         }
     }
     __syncthreads();
@@ -2221,28 +3226,83 @@ __global__ void __launch_bounds__(Config::blockSize, 768 / Config::blockSize) re
     }
     __syncthreads();
 
-    // Stage the tile grouped by region, then write each region's run contiguously.
-    _Pragma("unroll")
-    for (uint32_t k = 0; k < partitionItemsPerThread; ++k) {
-        const size_t i = base + k * blockSize + threadIdx.x;
-        if (i < n) {
-            const uint32_t b = binRank[k] >> 16;
-            const uint32_t r = binRank[k] & 0xffffu;
-            const uint32_t s = binStart[b] + r;
-            staged[s] = tag[k];
-            stagedBin[s] = static_cast<uint16_t>(b);
+    // Stage the tile grouped by region; write paired 16-bit keyRun entries as 32-bit stores when
+    // full-tile aligned.
+    if (fullTileVec) {
+        const bool vecKeyRun =
+            (placement.keyRun != nullptr) &&
+            ((reinterpret_cast<uintptr_t>(placement.keyRun) & 3u) == 0u);
+        uint32_t* const vKeyRun =
+            vecKeyRun ? reinterpret_cast<uint32_t*>(placement.keyRun + base) : nullptr;
+        _Pragma("unroll")
+        for (uint32_t p = 0; p < partitionItemsPerThread / 2; ++p) {
+            const uint32_t b0 = binRank[2 * p] >> 16;
+            const uint32_t r0 = binRank[2 * p] & 0xffffu;
+            staged[binStart[b0] + r0] = tag[2 * p];
+
+            const uint32_t b1 = binRank[2 * p + 1] >> 16;
+            const uint32_t r1 = binRank[2 * p + 1] & 0xffffu;
+            staged[binStart[b1] + r1] = tag[2 * p + 1];
+
             if (placement.keyRun != nullptr) {
-                placement.keyRun[i] = static_cast<uint16_t>(b << rankBits | r);
+                const uint32_t code0 = (b0 << rankBits) | r0;
+                const uint32_t code1 = (b1 << rankBits) | r1;
+                if (vecKeyRun) {
+                    vKeyRun[p * blockSize + threadIdx.x] = code0 | (code1 << 16);
+                } else {
+                    const size_t i0 = base + (p * blockSize + threadIdx.x) * 2;
+                    placement.keyRun[i0] = static_cast<uint16_t>(code0);
+                    placement.keyRun[i0 + 1] = static_cast<uint16_t>(code1);
+                }
+            }
+        }
+    } else {
+        _Pragma("unroll")
+        for (uint32_t k = 0; k < partitionItemsPerThread; ++k) {
+            const size_t i = base + k * blockSize + threadIdx.x;
+            if (i < n) {
+                const uint32_t b = binRank[k] >> 16;
+                const uint32_t r = binRank[k] & 0xffffu;
+                staged[binStart[b] + r] = tag[k];
+                if (placement.keyRun != nullptr) {
+                    placement.keyRun[i] = static_cast<uint16_t>((b << rankBits) | r);
+                }
             }
         }
     }
     __syncthreads();
 
-    const auto tileCount = static_cast<uint32_t>(min(static_cast<size_t>(tileSize), n - base));
-    for (uint32_t j = threadIdx.x; j < tileCount; j += blockSize) {
-        const uint32_t b = stagedBin[j];
-        if (regionBase[b] != noSlot) {
-            tags[regionBase[b] + (j - binStart[b])] = staged[j];
+    // Flush each region's contiguous run with a dedicated sub-warp so every global store burst
+    // targets a single region without needing a stagedBin array.
+    if constexpr (HighBins) {
+        // 1024 bins (~4 items/bin): 4 lanes per bin (64 bins in parallel per block).
+        const uint32_t subId = threadIdx.x >> 2;
+        const uint32_t subLane = threadIdx.x & 3u;
+        constexpr uint32_t groupsPerBlock = blockSize >> 2;
+        for (uint32_t b = subId; b < numRegions; b += groupsPerBlock) {
+            const uint32_t dst = regionBase[b];
+            if (dst != noSlot) {
+                const uint32_t start = binStart[b];
+                const uint32_t cnt = binCount[b];
+                for (uint32_t r = subLane; r < cnt; r += 4u) {
+                    tags[dst + r] = staged[start + r];
+                }
+            }
+        }
+    } else {
+        // <=512 bins (~8-16 items/bin): 8 lanes per bin (32 B = 1 exact L2 sector per burst).
+        const uint32_t subId = threadIdx.x >> 3;
+        const uint32_t subLane = threadIdx.x & 7u;
+        constexpr uint32_t groupsPerBlock = blockSize >> 3;
+        for (uint32_t b = subId; b < numRegions; b += groupsPerBlock) {
+            const uint32_t dst = regionBase[b];
+            if (dst != noSlot) {
+                const uint32_t start = binStart[b];
+                const uint32_t cnt = binCount[b];
+                for (uint32_t r = subLane; r < cnt; r += 8u) {
+                    tags[dst + r] = staged[start + r];
+                }
+            }
         }
     }
 }
@@ -2258,7 +3318,7 @@ __global__ void __launch_bounds__(sortedThreads, sortedBlocksPerSm) regionSorted
     using FilterType = Filter<Config>;
     using RegionTagType = typename FilterType::RegionTagType;
     using TagType = typename FilterType::TagType;
-    using BlockScan = cub::BlockScan<uint32_t, sortedThreads>;
+    using BlockScan = cub::BlockScan<uint32_t, sortedThreads, cub::BLOCK_SCAN_WARP_SCANS>;
     using BlockReduce = cub::BlockReduce<int32_t, sortedThreads>;
     constexpr uint32_t threads = sortedThreads;
     constexpr uint32_t chunk = sortedChunk<RegionTagType>;
@@ -2324,12 +3384,32 @@ __global__ void __launch_bounds__(sortedThreads, sortedBlocksPerSm) regionSorted
     static_assert(chunk <= 1u << 16, "sorted positions are 16-bit");
     uint32_t packedPos[(items + 1) / 2] = {};
     auto posOf = [&](uint32_t k) { return (packedPos[k / 2] >> (16 * (k % 2))) & 0xffffu; };
-    _Pragma("unroll")
-    for (uint32_t k = 0; k < items; ++k) {
-        const uint32_t j = k * threads + threadIdx.x;
-        if (j < valid) {
-            tag[k] = tags[base + j];
-            packedPos[k / 2] |= atomicAdd(&binStart[binOf(tag[k])], 1u) << (16 * (k % 2));
+    const bool fullVecSort =
+        (sizeof(RegionTagType) == 4) && ((items % 4u) == 0u) && (valid == chunk) &&
+        ((reinterpret_cast<uintptr_t>(tags + base) & 15u) == 0u);
+    if (fullVecSort) {
+        const auto* const vTags = reinterpret_cast<const uint4*>(tags + base);
+        _Pragma("unroll")
+        for (uint32_t v = 0; v < items / 4u; ++v) {
+            const uint4 q = vTags[v * threads + threadIdx.x];
+            tag[v * 4u + 0u] = static_cast<RegionTagType>(q.x);
+            tag[v * 4u + 1u] = static_cast<RegionTagType>(q.y);
+            tag[v * 4u + 2u] = static_cast<RegionTagType>(q.z);
+            tag[v * 4u + 3u] = static_cast<RegionTagType>(q.w);
+            _Pragma("unroll")
+            for (uint32_t s = 0; s < 4u; ++s) {
+                const uint32_t k = v * 4u + s;
+                packedPos[k / 2] |= atomicAdd(&binStart[binOf(tag[k])], 1u) << (16 * (k % 2));
+            }
+        }
+    } else {
+        _Pragma("unroll")
+        for (uint32_t k = 0; k < items; ++k) {
+            const uint32_t j = k * threads + threadIdx.x;
+            if (j < valid) {
+                tag[k] = tags[base + j];
+                packedPos[k / 2] |= atomicAdd(&binStart[binOf(tag[k])], 1u) << (16 * (k % 2));
+            }
         }
     }
     __syncthreads();
@@ -2339,7 +3419,7 @@ __global__ void __launch_bounds__(sortedThreads, sortedBlocksPerSm) regionSorted
     __syncthreads();
     _Pragma("unroll")
     for (uint32_t k = 0; k < items; ++k) {
-        if (k * threads + threadIdx.x < valid) {
+        if (fullVecSort || (k * threads + threadIdx.x < valid)) {
             // The rank within a bin plus the bin's start is below the chunk size, so no carry.
             packedPos[k / 2] += binStart[binOf(tag[k])] << (16 * (k % 2));
             sorted[posOf(k)] = tag[k];
@@ -2373,8 +3453,9 @@ __global__ void __launch_bounds__(sortedThreads, sortedBlocksPerSm) regionSorted
                 success = filter->tryInsertAtBucket(i1, fp1);
                 deferred |= uint32_t(!success) << k;
             } else if constexpr (Op == RegionOp::Delete) {
-                success = filter->tryRemoveAtBucket(i1, fp1);
-                deferred |= uint32_t(!success) << k;
+                bool overflow = false;
+                success = filter->tryRemoveAtBucket(i1, fp1, &overflow);
+                deferred |= uint32_t(!success && overflow) << k;
             } else {
                 bool overflow = false;
                 success = buckets[i1].contains(fp1, &overflow);
@@ -2471,13 +3552,34 @@ __global__ void __launch_bounds__(sortedThreads, sortedBlocksPerSm) regionSorted
 
     // Back to slot order. Words past `valid` may belong to the next region, whose capacity can be
     // smaller than a chunk, so they are left alone.
-    _Pragma("unroll")
-    for (uint32_t k = 0; k < items; ++k) {
-        const uint32_t j = k * threads + threadIdx.x;
-        const bool success = j < valid && ((hits[posOf(k) / 32] >> (posOf(k) % 32)) & 1u);
-        const uint32_t bits = __ballot_sync(0xffffffffu, success);
-        if (lane == 0 && j < valid) {
-            results[base / 32 + k * (threads / 32) + warp] = bits;
+    if (fullVecSort) {
+        _Pragma("unroll")
+        for (uint32_t v = 0; v < items / 4u; ++v) {
+            uint32_t ok4 = 0u;
+            _Pragma("unroll")
+            for (uint32_t s = 0; s < 4u; ++s) {
+                const uint32_t pos = posOf(v * 4u + s);
+                if ((hits[pos / 32] >> (pos % 32)) & 1u) {
+                    ok4 |= 1u << s;
+                }
+            }
+            uint32_t w32 = ok4 << ((lane & 7u) * 4u);
+            w32 |= __shfl_xor_sync(0xffffffffu, w32, 1u);
+            w32 |= __shfl_xor_sync(0xffffffffu, w32, 2u);
+            w32 |= __shfl_xor_sync(0xffffffffu, w32, 4u);
+            if ((lane & 7u) == 0u) {
+                results[base / 32 + ((v * threads + threadIdx.x) * 4u) / 32u] = w32;
+            }
+        }
+    } else {
+        _Pragma("unroll")
+        for (uint32_t k = 0; k < items; ++k) {
+            const uint32_t j = k * threads + threadIdx.x;
+            const bool success = j < valid && ((hits[posOf(k) / 32] >> (posOf(k) % 32)) & 1u);
+            const uint32_t bits = __ballot_sync(0xffffffffu, success);
+            if (lane == 0 && j < valid) {
+                results[base / 32 + k * (threads / 32) + warp] = bits;
+            }
         }
     }
 }
@@ -2524,6 +3626,1511 @@ __global__ void gatherBitmapKernel(
     } else {
         for (size_t idx = first; idx < min(first + items, n); ++idx) {
             output[idx] = bit(placement.keyRun[idx]);
+        }
+    }
+}
+
+template <typename Config, uint32_t NumShards, uint32_t Threads, uint32_t TileKeys>
+__global__ void __launch_bounds__(Threads) directShardScatterKernel(
+    const typename Config::KeyType* keys,
+    size_t n,
+    size_t numBuckets,
+    uint32_t shardBits,
+    uint32_t shardCap,
+    uint32_t* shardCounts,
+    typename Filter<Config>::RegionTagType* shardTags,
+    uint32_t* overflow
+) {
+    using FilterType = Filter<Config>;
+    using T = typename Config::KeyType;
+    using RegionTagType = typename FilterType::RegionTagType;
+    using BlockScan = cub::BlockScan<uint32_t, Threads, cub::BLOCK_SCAN_WARP_SCANS>;
+    constexpr uint32_t itemsPerThread = TileKeys / Threads;
+    constexpr uint32_t binsPerThread = NumShards / Threads;
+    constexpr uint32_t noSlot = UINT32_MAX;
+
+    __shared__ typename BlockScan::TempStorage scanStorage;
+    extern __shared__ uint32_t smem[];
+    uint32_t* const binArr = smem;
+    uint32_t* const binGlobal = binArr + NumShards + 1u;
+    auto* const staged = reinterpret_cast<RegionTagType*>(binGlobal + NumShards);
+
+    const uint32_t tid = threadIdx.x;
+    const size_t tileStart = static_cast<size_t>(blockIdx.x) * TileKeys;
+    if (tileStart >= n) {
+        return;
+    }
+    const uint32_t tileCount =
+        static_cast<uint32_t>((n - tileStart) < TileKeys ? (n - tileStart) : TileKeys);
+    const uint32_t localMask = (1u << shardBits) - 1u;
+
+    for (uint32_t b = tid; b < NumShards; b += Threads) {
+        binArr[b] = 0u;
+    }
+    if (tid == 0u) {
+        binArr[NumShards] = 0u;
+    }
+    __syncthreads();
+
+    RegionTagType myTag[itemsPerThread];
+    uint32_t myShardRank[itemsPerThread];
+
+    const bool fullVec = (sizeof(T) == 8) && (tileCount == TileKeys) &&
+                         ((reinterpret_cast<uintptr_t>(keys + tileStart) & 15u) == 0u);
+    if (fullVec) {
+        const auto* const kVec = reinterpret_cast<const ulonglong2*>(keys + tileStart);
+        _Pragma("unroll")
+        for (uint32_t p = 0; p < itemsPerThread / 2u; ++p) {
+            const ulonglong2 kv = kVec[p * Threads + tid];
+            T ks[2];
+            if constexpr (sizeof(T) == 8) {
+                ks[0] = static_cast<T>(kv.x);
+                ks[1] = static_cast<T>(kv.y);
+            }
+            _Pragma("unroll")
+            for (uint32_t s = 0; s < 2u; ++s) {
+                auto [bucket, fp] = FilterType::getPrimaryBucketAndFP(ks[s], numBuckets);
+                const uint32_t shard = static_cast<uint32_t>(bucket >> shardBits);
+                const uint32_t localB = static_cast<uint32_t>(bucket) & localMask;
+                const uint32_t rank = atomicAdd(&binArr[shard], 1u);
+                myTag[p * 2u + s] =
+                    (static_cast<RegionTagType>(localB) << Config::bitsPerTag) | fp;
+                myShardRank[p * 2u + s] = (shard << 16) | rank;
+            }
+        }
+    } else {
+        _Pragma("unroll")
+        for (uint32_t k = 0; k < itemsPerThread; ++k) {
+            const uint32_t j = k * Threads + tid;
+            if (j < tileCount) {
+                auto [bucket, fp] =
+                    FilterType::getPrimaryBucketAndFP(keys[tileStart + j], numBuckets);
+                const uint32_t shard = static_cast<uint32_t>(bucket >> shardBits);
+                const uint32_t localB = static_cast<uint32_t>(bucket) & localMask;
+                const uint32_t rank = atomicAdd(&binArr[shard], 1u);
+                myTag[k] = (static_cast<RegionTagType>(localB) << Config::bitsPerTag) | fp;
+                myShardRank[k] = (shard << 16) | rank;
+            } else {
+                myShardRank[k] = noSlot;
+            }
+        }
+    }
+    __syncthreads();
+
+    uint32_t c[binsPerThread];
+    _Pragma("unroll")
+    for (uint32_t i = 0; i < binsPerThread; ++i) {
+        const uint32_t b = tid * binsPerThread + i;
+        const uint32_t cnt = binArr[b];
+        c[i] = cnt;
+        uint32_t gBase = noSlot;
+        if (cnt > 0u) {
+            const uint32_t off = atomicAdd(&shardCounts[b], cnt);
+            if (off + cnt <= shardCap) {
+                gBase = off;
+            } else {
+                atomicOr(overflow, 1u);
+            }
+        }
+        binGlobal[b] = gBase;
+    }
+    uint32_t blockTotal = 0u;
+    BlockScan(scanStorage).ExclusiveSum(c, c, blockTotal);
+    _Pragma("unroll")
+    for (uint32_t i = 0; i < binsPerThread; ++i) {
+        binArr[tid * binsPerThread + i] = c[i];
+    }
+    if (tid == 0u) {
+        binArr[NumShards] = blockTotal;
+    }
+    __syncthreads();
+
+    _Pragma("unroll")
+    for (uint32_t k = 0; k < itemsPerThread; ++k) {
+        const uint32_t sr = myShardRank[k];
+        if (sr != noSlot) {
+            staged[binArr[sr >> 16] + (sr & 0xffffu)] = myTag[k];
+        }
+    }
+    __syncthreads();
+
+    constexpr uint32_t lanesPerBin = 4u;
+    const uint32_t laneInGroup = tid & (lanesPerBin - 1u);
+    const uint32_t groupId = tid / lanesPerBin;
+    const uint32_t numGroups = Threads / lanesPerBin;
+    for (uint32_t b = groupId; b < NumShards; b += numGroups) {
+        const uint32_t gBase = binGlobal[b];
+        if (gBase == noSlot) {
+            continue;
+        }
+        const uint32_t sBase = binArr[b];
+        const uint32_t cnt = binArr[b + 1u] - sBase;
+        RegionTagType* const out = shardTags + static_cast<size_t>(b) * shardCap + gBase;
+        for (uint32_t k = laneInGroup; k < cnt; k += lanesPerBin) {
+            out[k] = staged[sBase + k];
+        }
+    }
+}
+
+template <typename Config, bool WithResults>
+__global__ void __launch_bounds__(256, 6) subScatterStagedKernel(
+    const typename Filter<Config>::RegionTagType* tags,
+    const uint32_t* regionCounts,
+    RegionLayout layout,
+    uint32_t rStart,
+    uint32_t tilesPerRegion,
+    uint32_t numSub,
+    uint32_t shardBits,
+    uint32_t shardCap,
+    uint32_t regionSubCap,
+    typename Filter<Config>::RegionTagType* subTags,
+    uint16_t* subKeyRun,
+    uint32_t* subRunSlot,
+    uint32_t* shardCounts,
+    uint32_t* overflow
+) {
+    using RegionTagType = typename Filter<Config>::RegionTagType;
+    constexpr uint32_t blockThreads = 256;
+    constexpr uint32_t warpsPerBlock = blockThreads / 32u;
+    constexpr uint32_t itemsPerThread = subScatterTileSize / blockThreads;  // 4 keys/thread
+    constexpr uint32_t noSlot = UINT32_MAX;
+
+    if (regionCounts[layout.numRegions] != 0) {
+        return;
+    }
+
+    const uint32_t rRel = blockIdx.x / tilesPerRegion;
+    const uint32_t tile = blockIdx.x % tilesPerRegion;
+    const uint32_t r = rStart + rRel;
+    const uint32_t count = min(regionCounts[r], layout.capacity);
+    const uint32_t chunkStart = tile * subScatterTileSize;
+    if (chunkStart >= count) {
+        return;
+    }
+    const uint32_t chunkCount = min(subScatterTileSize, count - chunkStart);
+
+    // Per-warp histograms padded to 33 avoid cross-warp SMEM atomic contention and bank conflicts,
+    // keeping SMEM ~5.5 KiB so 2 blocks/SM backfill idle SM slots alongside shardSmemKernel.
+    __shared__ uint32_t warpHist[warpsPerBlock][33];
+    __shared__ uint32_t binStart[32];
+    __shared__ uint32_t binCount[32];
+    __shared__ uint32_t shardBase[32];
+    __shared__ RegionTagType stagedTags[subScatterTileSize];
+
+    const uint32_t warpId = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+
+    if (lane < numSub) {
+        warpHist[warpId][lane] = 0u;
+    }
+    __syncthreads();
+
+    const size_t inBase = static_cast<size_t>(r) * layout.capacity + chunkStart;
+    const size_t outSubBase = static_cast<size_t>(rRel) * regionSubCap;
+    const size_t outKeyBase = static_cast<size_t>(rRel) * layout.capacity + chunkStart;
+    const uint32_t subMask = numSub - 1;
+    const uint32_t subShift = static_cast<uint32_t>(Config::bitsPerTag) + shardBits;
+
+    RegionTagType myTag[itemsPerThread];
+    uint32_t mySubRank[itemsPerThread];
+
+    const bool fullVec = (chunkCount == subScatterTileSize) && (sizeof(RegionTagType) == 4) &&
+                         (itemsPerThread == 4u) &&
+                         ((reinterpret_cast<uintptr_t>(tags + inBase) & 15u) == 0u);
+    if (fullVec) {
+        const uint4 v = reinterpret_cast<const uint4*>(tags + inBase)[threadIdx.x];
+        myTag[0] = static_cast<RegionTagType>(v.x);
+        myTag[1] = static_cast<RegionTagType>(v.y);
+        myTag[2] = static_cast<RegionTagType>(v.z);
+        myTag[3] = static_cast<RegionTagType>(v.w);
+        _Pragma("unroll")
+        for (uint32_t k = 0; k < 4u; ++k) {
+            const uint32_t sub = static_cast<uint32_t>(myTag[k] >> subShift) & subMask;
+            const uint32_t rInWarp = atomicAdd(&warpHist[warpId][sub], 1u);
+            mySubRank[k] = (sub << 16) | rInWarp;
+        }
+    } else {
+        _Pragma("unroll")
+        for (uint32_t k = 0; k < itemsPerThread; ++k) {
+            const uint32_t localIdx = k * blockThreads + threadIdx.x;
+            if (localIdx < chunkCount) {
+                const RegionTagType entry = tags[inBase + localIdx];
+                myTag[k] = entry;
+                const uint32_t sub = static_cast<uint32_t>(entry >> subShift) & subMask;
+                const uint32_t rInWarp = atomicAdd(&warpHist[warpId][sub], 1u);
+                mySubRank[k] = (sub << 16) | rInWarp;
+            }
+        }
+    }
+    __syncthreads();
+
+    // Warp 0 reduces warp histograms into per-warp offsets + total bin counts and claims slots.
+    if (warpId == 0u) {
+        uint32_t total = 0u;
+        if (lane < numSub) {
+            _Pragma("unroll")
+            for (uint32_t w = 0; w < warpsPerBlock; ++w) {
+                const uint32_t c = warpHist[w][lane];
+                warpHist[w][lane] = total;
+                total += c;
+            }
+        }
+        uint32_t scan = total;
+        _Pragma("unroll")
+        for (uint32_t delta = 1; delta < 32u; delta <<= 1) {
+            const uint32_t up = __shfl_up_sync(0xffffffffu, scan, delta);
+            if (lane >= delta) {
+                scan += up;
+            }
+        }
+        if (lane < numSub) {
+            binStart[lane] = scan - total;
+            binCount[lane] = total;
+            uint32_t base = noSlot;
+            if (total > 0u) {
+                const uint32_t off = atomicAdd(&shardCounts[rRel * numSub + lane], total);
+                if (off + total <= shardCap) {
+                    base = lane * shardCap + off;
+                } else {
+                    atomicOr(overflow, 1u);
+                }
+            }
+            shardBase[lane] = base;
+            if constexpr (WithResults) {
+                subRunSlot[(static_cast<size_t>(rRel) * tilesPerRegion + tile) * numSub + lane] =
+                    base != noSlot ? base : 0u;
+            }
+        }
+    }
+    __syncthreads();
+
+    if (fullVec) {
+        uint16_t codes[4];
+        _Pragma("unroll")
+        for (uint32_t k = 0; k < 4u; ++k) {
+            const uint32_t sub = mySubRank[k] >> 16;
+            const uint32_t rank = warpHist[warpId][sub] + (mySubRank[k] & 0xffffu);
+            stagedTags[binStart[sub] + rank] = myTag[k];
+            if constexpr (WithResults) {
+                codes[k] = static_cast<uint16_t>((sub << 10) | rank);
+            }
+        }
+        if constexpr (WithResults) {
+            const uint32_t lo =
+                static_cast<uint32_t>(codes[0]) | (static_cast<uint32_t>(codes[1]) << 16);
+            const uint32_t hi =
+                static_cast<uint32_t>(codes[2]) | (static_cast<uint32_t>(codes[3]) << 16);
+            reinterpret_cast<uint2*>(subKeyRun + outKeyBase)[threadIdx.x] = make_uint2(lo, hi);
+        }
+    } else {
+        _Pragma("unroll")
+        for (uint32_t k = 0; k < itemsPerThread; ++k) {
+            const uint32_t localIdx = k * blockThreads + threadIdx.x;
+            if (localIdx < chunkCount) {
+                const uint32_t sub = mySubRank[k] >> 16;
+                const uint32_t rank = warpHist[warpId][sub] + (mySubRank[k] & 0xffffu);
+                stagedTags[binStart[sub] + rank] = myTag[k];
+                if constexpr (WithResults) {
+                    subKeyRun[outKeyBase + localIdx] = static_cast<uint16_t>((sub << 10) | rank);
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    // Flush each sub-shard's contiguous run with a dedicated warp (128-byte coalesced bursts).
+    for (uint32_t sub = warpId; sub < numSub; sub += warpsPerBlock) {
+        const uint32_t base = shardBase[sub];
+        if (base != noSlot) {
+            const uint32_t start = binStart[sub];
+            const uint32_t cnt = binCount[sub];
+            for (uint32_t rIdx = lane; rIdx < cnt; rIdx += 32u) {
+                subTags[outSubBase + base + rIdx] = stagedTags[start + rIdx];
+            }
+        }
+    }
+}
+
+template <typename Config, RegionOp Op>
+__global__ void shardSmemKernel(
+    const typename Filter<Config>::RegionTagType* subTags,
+    const uint32_t* regionCounts,
+    RegionLayout layout,
+    uint32_t rStart,
+    uint32_t numSub,
+    uint32_t subBits,
+    uint32_t shardBits,
+    uint32_t shardCap,
+    uint32_t regionSubCap,
+    const uint32_t* shardCounts,
+    uint32_t* subResults,
+    bool filterEmpty,
+    Filter<Config>* filter
+) {
+    if constexpr (!Filter<Config>::supportsSmemShardConfig()) {
+        return;
+    } else {
+        namespace cg = cooperative_groups;
+        using FilterType = Filter<Config>;
+        using Bucket = typename FilterType::Bucket;
+        using TagType = typename FilterType::TagType;
+        using WordType = typename Bucket::WordType;
+        using AltPolicy = typename Config::AltBucketPolicy;
+        using BlockReduce = cub::BlockReduce<int32_t, shardThreads>;
+
+        constexpr uint32_t shardBuckets = static_cast<uint32_t>(AltPolicy::localShardBuckets);
+        constexpr uint32_t shardBucketMask = shardBuckets - 1u;
+        constexpr uint32_t slotsPerBucket = static_cast<uint32_t>(Config::bucketSize);
+        constexpr uint32_t slotMask = slotsPerBucket - 1u;
+        constexpr uint32_t bitsPerTag = static_cast<uint32_t>(Config::bitsPerTag);
+        constexpr uint32_t tagFpMask = static_cast<uint32_t>(FilterType::fpMask);
+        constexpr uint32_t fullTagMask =
+            bitsPerTag == 32 ? 0xffffffffu : ((1u << bitsPerTag) - 1u);
+        constexpr uint32_t tagsPerWord32 = static_cast<uint32_t>(sizeof(uint32_t) / sizeof(TagType));
+        constexpr uint32_t words32PerBucket =
+            static_cast<uint32_t>(sizeof(Bucket) / sizeof(uint32_t));
+        constexpr uint32_t words32PerWord =
+            static_cast<uint32_t>(sizeof(WordType) / sizeof(uint32_t));
+        constexpr uint32_t shardSlots = shardBuckets * slotsPerBucket;
+        constexpr uint32_t overflowWordCount = (shardSlots + 31u) / 32u;
+
+        if (regionCounts[layout.numRegions] != 0) {
+            return;
+        }
+
+        const uint32_t rRel = blockIdx.x / numSub;
+        const uint32_t s = blockIdx.x % numSub;
+        const uint32_t r = rStart + rRel;
+        const uint32_t shardCount = min(shardCounts[rRel * numSub + s], shardCap);
+        if (shardCount == 0) {
+            return;
+        }
+
+        const uint32_t shardOff = s * shardCap;
+        const size_t tagBase = static_cast<size_t>(rRel) * regionSubCap + shardOff;
+        const size_t globalBucketBase =
+            ((static_cast<size_t>(r) << subBits) | static_cast<size_t>(s)) << shardBits;
+        auto* const globalBuckets = filter->d_buckets + globalBucketBase;
+
+        extern __shared__ uint4 smemRaw[];
+
+        if constexpr (Op == RegionOp::Contains || Op == RegionOp::Delete) {
+            // Cooperative Groups partition: one lane per 16-byte uint4 for wide buckets (>=64 B),
+            // or cgTileSize = 1 for compact buckets (<=32 B) so all 1024 threads run independent keys.
+            constexpr uint32_t rawTile =
+                sizeof(Bucket) <= 32 ? 1u : static_cast<uint32_t>(sizeof(Bucket) / sizeof(uint4));
+            constexpr uint32_t cgTileSize = rawTile <= 32u ? rawTile : 32u;
+            static_assert(cgTileSize <= 32u && (cgTileSize & (cgTileSize - 1u)) == 0u);
+            constexpr uint32_t tilesPerBlock = shardThreads / cgTileSize;
+            constexpr uint32_t tilesPerWarp = 32u / cgTileSize;
+            constexpr uint32_t wordsPerVec4 =
+                static_cast<uint32_t>(sizeof(uint4) / sizeof(WordType));
+            constexpr uint32_t vecsPerBucket =
+                static_cast<uint32_t>(sizeof(Bucket) / sizeof(uint4));
+
+            auto tile = cg::tiled_partition<cgTileSize>(cg::this_thread_block());
+            const uint32_t tileId = threadIdx.x / cgTileSize;
+            const uint32_t tileRank = tile.thread_rank();
+            const uint32_t warpId = threadIdx.x >> 5;
+            const uint32_t lane = threadIdx.x & 31u;
+            const uint32_t tileLaneBase = lane & ~(cgTileSize - 1u);
+            constexpr uint32_t tileFullMask =
+                cgTileSize == 32u ? 0xffffffffu : ((1u << cgTileSize) - 1u);
+
+            // Uniform-mask collectives preserve Cooperative Groups tile partitioning while
+            // avoiding non-uniform membermask BRA.DIV serialization on SM70+.
+            auto tileBallot = [&](bool pred) -> uint32_t {
+                if constexpr (cgTileSize == 1u) {
+                    return pred ? 1u : 0u;
+                } else if constexpr (cgTileSize == 32u) {
+                    return tile.ballot(pred);
+                } else {
+                    return (__ballot_sync(0xffffffffu, pred) >> tileLaneBase) & tileFullMask;
+                }
+            };
+            auto tileAny = [&](bool pred) -> bool {
+                if constexpr (cgTileSize == 1u) {
+                    return pred;
+                } else if constexpr (cgTileSize == 32u) {
+                    return tile.any(pred);
+                } else {
+                    return tileBallot(pred) != 0u;
+                }
+            };
+            auto tileShfl = [&](int val, uint32_t srcRank) -> int {
+                if constexpr (cgTileSize == 1u) {
+                    return val;
+                } else if constexpr (cgTileSize == 32u) {
+                    return tile.shfl(val, srcRank);
+                } else {
+                    return __shfl_sync(0xffffffffu, val, static_cast<int>(srcRank), cgTileSize);
+                }
+            };
+
+            __shared__ typename BlockReduce::TempStorage reduceStorage;
+            __shared__ uint32_t resBuf[32];
+
+            auto* const gVec = reinterpret_cast<uint4*>(globalBuckets);
+            for (uint32_t i = threadIdx.x; i < 4096u; i += shardThreads) {
+                smemRaw[i] = gVec[i];
+            }
+            __syncthreads();
+
+            auto* const smemBucketWords = reinterpret_cast<WordType*>(smemRaw);
+            auto* const smemWords32 = reinterpret_cast<uint32_t*>(smemRaw);
+
+            // Vectorized SMEM scan of bucket `b` across the cooperative tile.
+            auto scanBucketSmemCG =
+                [&](bool active, uint32_t b, TagType fp, bool checkOverflow, bool& ovOut)
+                -> uint32_t {
+                uint32_t localMatchMask = 0u;
+                ovOut = false;
+                if (!active) {
+                    return 0u;
+                }
+                const WordType rep = detail::replicateTag<TagType, WordType>(fp);
+                const uint32_t ovWord = static_cast<uint32_t>(Bucket::overflowWord(fp));
+                const WordType ovBit = Bucket::overflowBit(fp);
+                if constexpr (sizeof(Bucket) >= sizeof(uint4)) {
+                    constexpr uint32_t vecsPerLane = vecsPerBucket / cgTileSize;
+                    _Pragma("unroll")
+                    for (uint32_t vi = 0; vi < vecsPerLane; ++vi) {
+                        const uint32_t vecIdx = tileRank + vi * cgTileSize;
+                        const uint4 v = smemRaw[b * vecsPerBucket + vecIdx];
+                        WordType laneWords[wordsPerVec4];
+                        if constexpr (sizeof(WordType) == 8) {
+                            laneWords[0] = (static_cast<uint64_t>(v.y) << 32) | v.x;
+                            laneWords[1] = (static_cast<uint64_t>(v.w) << 32) | v.z;
+                        } else {
+                            laneWords[0] = v.x;
+                            laneWords[1] = v.y;
+                            laneWords[2] = v.z;
+                            laneWords[3] = v.w;
+                        }
+                        _Pragma("unroll")
+                        for (uint32_t k = 0; k < wordsPerVec4; ++k) {
+                            const uint32_t wIdx = vecIdx * wordsPerVec4 + k;
+                            if (Bucket::fpZeroMask(laneWords[k] ^ rep) != 0) {
+                                localMatchMask |= 1u << (vi * wordsPerVec4 + k);
+                            }
+                            if (checkOverflow && wIdx == ovWord) {
+                                ovOut |= (laneWords[k] & ovBit) != 0;
+                            }
+                        }
+                    }
+                } else {
+                    _Pragma("unroll")
+                    for (uint32_t wIdx = 0; wIdx < Bucket::wordCount; ++wIdx) {
+                        const WordType wordVal = smemBucketWords[b * Bucket::wordCount + wIdx];
+                        if (Bucket::fpZeroMask(wordVal ^ rep) != 0) {
+                            localMatchMask |= 1u << wIdx;
+                        }
+                        if (checkOverflow && wIdx == ovWord) {
+                            ovOut |= (wordVal & ovBit) != 0;
+                        }
+                    }
+                }
+                return localMatchMask;
+            };
+
+            auto casRemoveWord = [&](uint32_t* bw, uint32_t wIdx, TagType fp) -> bool {
+                _Pragma("unroll")
+                for (uint32_t h = 0; h < words32PerWord; ++h) {
+                    uint32_t* const wordPtr = &bw[wIdx * words32PerWord + h];
+                    uint32_t expected = *wordPtr;
+#ifndef CUCKOO_FILTER_COUNT_DELETE_CAS
+                    _Pragma("unroll")
+                    for (uint32_t slot32 = 0; slot32 < tagsPerWord32; ++slot32) {
+                        const uint32_t sh = slot32 * bitsPerTag;
+                        if (((expected >> sh) & tagFpMask) == static_cast<uint32_t>(fp)) {
+                            const uint32_t old = atomicAnd(wordPtr, ~(tagFpMask << sh));
+                            if (((old >> sh) & tagFpMask) == static_cast<uint32_t>(fp)) {
+                                return true;
+                            }
+                        }
+                    }
+#else
+                    while (true) {
+                        uint32_t desired = expected;
+                        bool foundSlot = false;
+                        _Pragma("unroll")
+                        for (uint32_t slot32 = 0; slot32 < tagsPerWord32; ++slot32) {
+                            const uint32_t sh = slot32 * bitsPerTag;
+                            if (((expected >> sh) & tagFpMask) == static_cast<uint32_t>(fp)) {
+                                desired = expected & ~(tagFpMask << sh);
+                                foundSlot = true;
+                                break;
+                            }
+                        }
+                        if (!foundSlot) {
+                            break;
+                        }
+                        filter->d_deleteCasAttempts->fetch_add(1, cuda::memory_order_relaxed);
+                        const uint32_t old = atomicCAS(wordPtr, expected, desired);
+                        if (old == expected) {
+                            return true;
+                        }
+                        filter->d_deleteCasFailures->fetch_add(1, cuda::memory_order_relaxed);
+                        expected = old;
+                    }
+#endif
+                }
+                return false;
+            };
+
+            auto probeSmemCG = [&](bool active, uint32_t b, TagType fp, bool* overflowOut) -> bool {
+                if constexpr (cgTileSize == 1u) {
+                    if (!active) {
+                        return false;
+                    }
+                }
+                bool ov = false;
+                const uint32_t localMatchMask =
+                    scanBucketSmemCG(active, b, fp, overflowOut != nullptr, ov);
+                const bool anyHit = tileAny(localMatchMask != 0u);
+                if (overflowOut != nullptr) {
+                    *overflowOut = tileAny(!anyHit && ov);
+                }
+                return anyHit;
+            };
+
+            auto tryRemoveSmemCG =
+                [&](bool active, uint32_t b, TagType fp, bool* overflowOut) -> bool {
+                if constexpr (cgTileSize == 1u) {
+                    if (!active) {
+                        return false;
+                    }
+#ifndef CUCKOO_FILTER_COUNT_DELETE_CAS
+                    // Fast zero-spill single-site lock-free atomicAnd removal for compact buckets.
+                    // Keeping all indices compile-time constant prevents local-memory spills.
+                    const WordType rep = detail::replicateTag<TagType, WordType>(fp);
+                    WordType firstMask = 0;
+                    uint32_t firstW = 0u;
+                    uint32_t matchWordBits = 0u;
+                    bool ovFound = false;
+                    const uint32_t ovW = static_cast<uint32_t>(Bucket::overflowWord(fp));
+                    const WordType ovBit = Bucket::overflowBit(fp);
+
+                    auto inspectWord = [&](uint32_t w, WordType val) {
+                        const WordType m = Bucket::fpZeroMask(val ^ rep);
+                        if (m != 0) {
+                            matchWordBits |= 1u << w;
+                            if (firstMask == 0) {
+                                firstMask = m;
+                                firstW = w;
+                            }
+                        }
+                        if (overflowOut != nullptr && w == ovW && (val & ovBit) != 0) {
+                            ovFound = true;
+                        }
+                    };
+
+                    if constexpr (sizeof(Bucket) >= sizeof(uint4)) {
+                        _Pragma("unroll")
+                        for (uint32_t vi = 0; vi < vecsPerBucket; ++vi) {
+                            const uint4 v = smemRaw[b * vecsPerBucket + vi];
+                            if constexpr (sizeof(WordType) == 8) {
+                                inspectWord(vi * 2u, (static_cast<uint64_t>(v.y) << 32) | v.x);
+                                inspectWord(vi * 2u + 1u, (static_cast<uint64_t>(v.w) << 32) | v.z);
+                            } else {
+                                inspectWord(vi * 4u + 0u, v.x);
+                                inspectWord(vi * 4u + 1u, v.y);
+                                inspectWord(vi * 4u + 2u, v.z);
+                                inspectWord(vi * 4u + 3u, v.w);
+                            }
+                        }
+                    } else {
+                        _Pragma("unroll")
+                        for (uint32_t w = 0; w < Bucket::wordCount; ++w) {
+                            inspectWord(w, smemBucketWords[b * Bucket::wordCount + w]);
+                        }
+                    }
+
+                    if (firstMask != 0) {
+                        auto firstBit = [](WordType m) -> uint32_t {
+                            if constexpr (sizeof(WordType) == 4) {
+                                return static_cast<uint32_t>(__ffs(static_cast<int>(m)) - 1);
+                            } else {
+                                return static_cast<uint32_t>(__ffsll(static_cast<long long>(m)) - 1);
+                            }
+                        };
+                        uint32_t* const bw = smemWords32 + b * words32PerBucket;
+                        auto clearSlot = [&](uint32_t wIdx, uint32_t bitPos) -> bool {
+                            const uint32_t slotInW = bitPos / bitsPerTag;
+                            const uint32_t w32 = wIdx * words32PerWord + (slotInW / tagsPerWord32);
+                            const uint32_t sh = (slotInW % tagsPerWord32) * bitsPerTag;
+                            const uint32_t old = atomicAnd(&bw[w32], ~(tagFpMask << sh));
+                            return ((old >> sh) & tagFpMask) == static_cast<uint32_t>(fp);
+                        };
+
+                        const uint32_t bit0 = firstBit(firstMask);
+                        if (clearSlot(firstW, bit0)) {
+                            return true;
+                        }
+                        // Rare duplicate-fp race on the exact same slot: re-check matching words.
+                        uint32_t remWords = matchWordBits;
+                        while (remWords != 0u) {
+                            const uint32_t w = static_cast<uint32_t>(__ffs(remWords) - 1);
+                            remWords &= remWords - 1u;
+                            if (casRemoveWord(bw, w, fp)) {
+                                return true;
+                            }
+                        }
+                    }
+                    if (overflowOut != nullptr) {
+                        *overflowOut = ovFound;
+                    }
+                    return false;
+#endif
+                }
+                bool ov = false;
+                const uint32_t localMatchMask =
+                    scanBucketSmemCG(active, b, fp, overflowOut != nullptr, ov);
+
+                if constexpr (cgTileSize == 1u) {
+                    if (localMatchMask != 0u) {
+                        constexpr uint32_t wc = static_cast<uint32_t>(Bucket::wordCount);
+                        constexpr uint32_t wcMask = wc - 1u;
+                        const uint32_t startW =
+                            (static_cast<uint32_t>(fp) & slotMask) / Bucket::tagsPerWord;
+                        uint32_t rotMask = ((localMatchMask | (localMatchMask << wc)) >> startW) &
+                                           ((1u << wc) - 1u);
+                        uint32_t* const bw = smemWords32 + b * words32PerBucket;
+                        while (rotMask != 0u) {
+                            const uint32_t step = static_cast<uint32_t>(__ffs(rotMask) - 1);
+                            const uint32_t wIdx = (startW + step) & wcMask;
+                            rotMask &= rotMask - 1u;
+                            if (casRemoveWord(bw, wIdx, fp)) {
+                                return true;
+                            }
+                        }
+                    }
+                    if (overflowOut != nullptr) {
+                        *overflowOut = ov;
+                    }
+                    return false;
+                } else {
+                    const uint32_t laneMask = tileBallot(localMatchMask != 0u);
+                    const uint32_t startLane =
+                        ((static_cast<uint32_t>(fp) & slotMask) /
+                         (Bucket::tagsPerWord * wordsPerVec4)) &
+                        (cgTileSize - 1u);
+                    uint32_t rotMask = 0u;
+                    if (laneMask != 0u) {
+                        rotMask = (startLane == 0u)
+                                      ? laneMask
+                                      : (((laneMask >> startLane) |
+                                          (laneMask << (cgTileSize - startLane))) &
+                                         tileFullMask);
+                    }
+                    bool removedAny = false;
+                    while (__any_sync(0xffffffffu, rotMask != 0u)) {
+                        const bool hasWork = rotMask != 0u;
+                        uint32_t winner = 0u;
+                        int removed = 0;
+                        if (hasWork) {
+                            const uint32_t step = static_cast<uint32_t>(__ffs(rotMask) - 1);
+                            winner = (startLane + step) & (cgTileSize - 1u);
+                            rotMask &= rotMask - 1u;
+                            if (tileRank == winner) {
+                                uint32_t* const bw = smemWords32 + b * words32PerBucket;
+                                uint32_t wm = localMatchMask;
+                                while (wm != 0u && !removed) {
+                                    const uint32_t localBit = static_cast<uint32_t>(__ffs(wm) - 1);
+                                    wm &= wm - 1u;
+                                    const uint32_t vi = localBit / wordsPerVec4;
+                                    const uint32_t k = localBit % wordsPerVec4;
+                                    const uint32_t wIdx =
+                                        (tileRank + vi * cgTileSize) * wordsPerVec4 + k;
+                                    if (casRemoveWord(bw, wIdx, fp)) {
+                                        removed = 1;
+                                    }
+                                }
+                            }
+                        }
+                        const int tileRemoved = tileShfl(removed, winner);
+                        if (hasWork && tileRemoved != 0) {
+                            removedAny = true;
+                            rotMask = 0u;
+                        }
+                    }
+                    if (overflowOut != nullptr) {
+                        *overflowOut = tileAny(!removedAny && ov);
+                    }
+                    return removedAny;
+                }
+            };
+
+            int32_t changed = 0;
+            using RegionTagType = typename FilterType::RegionTagType;
+            const bool vecFast =
+                (cgTileSize == 1u) && (sizeof(RegionTagType) == 4) &&
+                ((reinterpret_cast<uintptr_t>(subTags + tagBase) & 15u) == 0u);
+            uint32_t scalarStart = 0u;
+            if (vecFast) {
+                const uint32_t vecCount = (shardCount / 32u) * 8u;
+                scalarStart = vecCount * 4u;
+                const auto* const vTags = reinterpret_cast<const uint4*>(subTags + tagBase);
+                for (uint32_t vBase = 0; vBase < vecCount; vBase += shardThreads) {
+                    const uint32_t v = vBase + threadIdx.x;
+                    uint32_t ok4 = 0u;
+                    if (v < vecCount) {
+                        const uint4 q = vTags[v];
+                        const RegionTagType es[4] = {
+                            static_cast<RegionTagType>(q.x),
+                            static_cast<RegionTagType>(q.y),
+                            static_cast<RegionTagType>(q.z),
+                            static_cast<RegionTagType>(q.w),
+                        };
+                        _Pragma("unroll")
+                        for (uint32_t k = 0; k < 4u; ++k) {
+                            const uint32_t b1 =
+                                static_cast<uint32_t>(es[k] >> Config::bitsPerTag) &
+                                shardBucketMask;
+                            const auto fp = static_cast<TagType>(es[k] & FilterType::fpMask);
+                            bool ov = false;
+                            bool ok;
+                            if constexpr (Op == RegionOp::Contains) {
+                                ok = probeSmemCG(true, b1, fp, &ov);
+                                if (!ok && ov) {
+                                    ok = probeSmemCG(
+                                        true, AltPolicy::getAlternateLocalBucket(b1, fp), fp,
+                                        nullptr
+                                    );
+                                }
+                            } else {
+                                ok = tryRemoveSmemCG(true, b1, fp, &ov);
+                                if (!ok && ov) {
+                                    ok = tryRemoveSmemCG(
+                                        true, AltPolicy::getAlternateLocalBucket(b1, fp), fp,
+                                        nullptr
+                                    );
+                                }
+                                changed += ok ? 1 : 0;
+                            }
+                            if (ok) {
+                                ok4 |= 1u << k;
+                            }
+                        }
+                    }
+                    if (subResults != nullptr) {
+                        uint32_t w32 = ok4 << ((lane & 7u) * 4u);
+                        w32 |= __shfl_xor_sync(0xffffffffu, w32, 1u);
+                        w32 |= __shfl_xor_sync(0xffffffffu, w32, 2u);
+                        w32 |= __shfl_xor_sync(0xffffffffu, w32, 4u);
+                        if ((lane & 7u) == 0u && v < vecCount) {
+                            subResults[(tagBase + v * 4u) >> 5] = w32;
+                        }
+                    }
+                }
+            }
+
+            for (uint32_t base = scalarStart; base < shardCount; base += tilesPerBlock) {
+                const uint32_t j = base + tileId;
+                const bool active = j < shardCount;
+                uint32_t b1 = 0u;
+                TagType fp = 0;
+                if (active) {
+                    const auto entry = subTags[tagBase + j];
+                    b1 = static_cast<uint32_t>(entry >> Config::bitsPerTag) & shardBucketMask;
+                    fp = static_cast<TagType>(entry & FilterType::fpMask);
+                }
+                bool ok = false;
+                bool overflow = false;
+                if constexpr (Op == RegionOp::Contains) {
+                    ok = probeSmemCG(active, b1, fp, &overflow);
+                    const bool needAlt = active && !ok && overflow;
+                    if (cgTileSize == 1u ? needAlt : __any_sync(0xffffffffu, needAlt)) {
+                        const uint32_t b2 =
+                            needAlt ? AltPolicy::getAlternateLocalBucket(b1, fp) : 0u;
+                        ok |= probeSmemCG(needAlt, b2, fp, nullptr);
+                    }
+                } else {
+                    ok = tryRemoveSmemCG(active, b1, fp, &overflow);
+                    const bool needAlt = active && !ok && overflow;
+                    if (cgTileSize == 1u ? needAlt : __any_sync(0xffffffffu, needAlt)) {
+                        const uint32_t b2 =
+                            needAlt ? AltPolicy::getAlternateLocalBucket(b1, fp) : 0u;
+                        ok |= tryRemoveSmemCG(needAlt, b2, fp, nullptr);
+                    }
+                    if (tileRank == 0) {
+                        changed += ok ? 1 : 0;
+                    }
+                }
+
+                if (subResults != nullptr) {
+                    if constexpr (cgTileSize == 1u) {
+                        const uint32_t bits = __ballot_sync(0xffffffffu, ok);
+                        if (lane == 0 && (base + warpId * 32u) < shardCount) {
+                            subResults[(tagBase + base) / 32u + warpId] = bits;
+                        }
+                    } else if constexpr (cgTileSize == 2u) {
+                        const uint32_t raw = __ballot_sync(0xffffffffu, ok);
+                        if (lane == 0 && (base + warpId * 16u) < shardCount) {
+                            uint16_t packed = 0;
+                            _Pragma("unroll")
+                            for (uint32_t k = 0; k < 16u; ++k) {
+                                packed |= static_cast<uint16_t>(((raw >> (k * 2u)) & 1u) << k);
+                            }
+                            reinterpret_cast<uint16_t*>(subResults)[(tagBase + base) / 16u + warpId] =
+                                packed;
+                        }
+                    } else if constexpr (cgTileSize == 4u) {
+                        const uint32_t raw = __ballot_sync(0xffffffffu, ok);
+                        if (lane == 0 && (base + warpId * 8u) < shardCount) {
+                            uint8_t packed = 0;
+                            _Pragma("unroll")
+                            for (uint32_t k = 0; k < 8u; ++k) {
+                                packed |= static_cast<uint8_t>(((raw >> (k * 4u)) & 1u) << k);
+                            }
+                            reinterpret_cast<uint8_t*>(subResults)[(tagBase + base) / 8u + warpId] =
+                                packed;
+                        }
+                    } else {
+                        constexpr uint32_t resWords = SDIV(tilesPerBlock, 32u);
+                        if (threadIdx.x < resWords) {
+                            resBuf[threadIdx.x] = 0u;
+                        }
+                        __syncthreads();
+                        if (tileRank == 0 && ok) {
+                            atomicOr(&resBuf[tileId >> 5], 1u << (tileId & 31u));
+                        }
+                        __syncthreads();
+                        if (threadIdx.x < resWords && (base + threadIdx.x * 32u) < shardCount) {
+                            subResults[(tagBase + base) / 32u + threadIdx.x] = resBuf[threadIdx.x];
+                        }
+                        __syncthreads();
+                    }
+                }
+            }
+
+            if constexpr (Op == RegionOp::Delete) {
+                __syncthreads();
+                for (uint32_t i = threadIdx.x; i < 4096u; i += shardThreads) {
+                    gVec[i] = smemRaw[i];
+                }
+                const int32_t blockSum = BlockReduce(reduceStorage).Sum(changed);
+                if (threadIdx.x == 0 && blockSum > 0) {
+                    filter->d_numOccupied->fetch_sub(blockSum, cuda::memory_order_relaxed);
+                }
+            }
+            (void)tilesPerWarp;
+        } else {
+            // Op == RegionOp::Insert: generic over any power-of-2 bucketSize (4..128) and
+            // bitsPerTag (8/16/32). Uses unpacked 32-bit per-bucket counts when <=2048 buckets
+            // (zero cross-bucket atomic collision) and packed 16-bit pairs for larger counts.
+            constexpr bool unpackedCounts = shardBuckets <= 2048u;
+            constexpr uint32_t countWords =
+                unpackedCounts ? shardBuckets : ((shardBuckets + 1u) / 2u);
+            constexpr uint32_t balanceThresh =
+                slotsPerBucket >= 8u ? (slotsPerBucket * 7u) / 8u : slotsPerBucket;
+
+            __shared__ typename BlockReduce::TempStorage reduceStorage;
+            __shared__ uint32_t evictCount;
+
+            auto* const smemTags = reinterpret_cast<TagType*>(smemRaw);
+            auto* const smemWords32 = reinterpret_cast<uint32_t*>(smemRaw);
+            auto* const slotCounts = reinterpret_cast<uint32_t*>(smemTags + shardSlots);
+            auto* const overflowWords = slotCounts + countWords;
+            auto* const placedBits = overflowWords + overflowWordCount;
+            auto* const evictQueue =
+                reinterpret_cast<uint16_t*>(placedBits + shardMaxWaveKeys / 32u);
+
+            auto getSlotCount = [&](uint32_t b) -> uint32_t {
+                if constexpr (unpackedCounts) {
+                    return slotCounts[b];
+                } else {
+                    return (slotCounts[b >> 1] >> ((b & 1u) * 16u)) & 0xffffu;
+                }
+            };
+            auto incSlotCount = [&](uint32_t b) -> uint32_t {
+                if constexpr (unpackedCounts) {
+                    return atomicAdd(&slotCounts[b], 1u);
+                } else {
+                    const uint32_t sh = (b & 1u) * 16u;
+                    return (atomicAdd(&slotCounts[b >> 1], 1u << sh) >> sh) & 0xffffu;
+                }
+            };
+            auto clampAllSlotCounts = [&]() {
+                if constexpr (unpackedCounts) {
+                    for (uint32_t b = threadIdx.x; b < shardBuckets; b += shardThreads) {
+                        if (slotCounts[b] > slotsPerBucket) {
+                            slotCounts[b] = slotsPerBucket;
+                        }
+                    }
+                } else {
+                    for (uint32_t p = threadIdx.x; p < countWords; p += shardThreads) {
+                        const uint32_t v = slotCounts[p];
+                        const uint32_t lo = min(v & 0xffffu, slotsPerBucket);
+                        const uint32_t hi = min(v >> 16, slotsPerBucket);
+                        slotCounts[p] = lo | (hi << 16);
+                    }
+                }
+            };
+
+            if (filterEmpty) {
+                for (uint32_t i = threadIdx.x; i < 4096u; i += shardThreads) {
+                    smemRaw[i] = make_uint4(0u, 0u, 0u, 0u);
+                }
+                for (uint32_t i = threadIdx.x; i < countWords; i += shardThreads) {
+                    slotCounts[i] = 0u;
+                }
+                for (uint32_t i = threadIdx.x; i < overflowWordCount; i += shardThreads) {
+                    overflowWords[i] = 0u;
+                }
+            } else {
+                const auto* const gVec = reinterpret_cast<const uint4*>(globalBuckets);
+                for (uint32_t i = threadIdx.x; i < 4096u; i += shardThreads) {
+                    smemRaw[i] = gVec[i];
+                }
+                for (uint32_t i = threadIdx.x; i < overflowWordCount; i += shardThreads) {
+                    overflowWords[i] = 0u;
+                }
+                __syncthreads();
+                if constexpr (unpackedCounts) {
+                    for (uint32_t b = threadIdx.x; b < shardBuckets; b += shardThreads) {
+                        TagType* const bt = smemTags + b * slotsPerBucket;
+                        uint32_t cnt = 0u;
+                        for (uint32_t slot = 0; slot < slotsPerBucket; ++slot) {
+                            const uint32_t raw = static_cast<uint32_t>(bt[slot]);
+                            if ((raw >> (bitsPerTag - 1u)) & 1u) {
+                                const uint32_t bitIdx = b * slotsPerBucket + slot;
+                                atomicOr(&overflowWords[bitIdx >> 5], 1u << (bitIdx & 31u));
+                            }
+                            const auto fp = static_cast<TagType>(raw & tagFpMask);
+                            if (fp != 0) {
+                                bt[cnt++] = fp;
+                            }
+                        }
+                        for (uint32_t slot = cnt; slot < slotsPerBucket; ++slot) {
+                            bt[slot] = 0;
+                        }
+                        slotCounts[b] = cnt;
+                    }
+                } else {
+                    for (uint32_t p = threadIdx.x; p < countWords; p += shardThreads) {
+                        uint32_t countsPair = 0u;
+                        _Pragma("unroll")
+                        for (uint32_t half = 0; half < 2u; ++half) {
+                            const uint32_t b = p * 2u + half;
+                            if (b >= shardBuckets) {
+                                break;
+                            }
+                            TagType* const bt = smemTags + b * slotsPerBucket;
+                            uint32_t cnt = 0u;
+                            for (uint32_t slot = 0; slot < slotsPerBucket; ++slot) {
+                                const uint32_t raw = static_cast<uint32_t>(bt[slot]);
+                                if ((raw >> (bitsPerTag - 1u)) & 1u) {
+                                    const uint32_t bitIdx = b * slotsPerBucket + slot;
+                                    atomicOr(&overflowWords[bitIdx >> 5], 1u << (bitIdx & 31u));
+                                }
+                                const auto fp = static_cast<TagType>(raw & tagFpMask);
+                                if (fp != 0) {
+                                    bt[cnt++] = fp;
+                                }
+                            }
+                            for (uint32_t slot = cnt; slot < slotsPerBucket; ++slot) {
+                                bt[slot] = 0;
+                            }
+                            countsPair |= cnt << (half * 16u);
+                        }
+                        slotCounts[p] = countsPair;
+                    }
+                }
+            }
+            __syncthreads();
+
+            auto markOverflowSmem = [&](uint32_t b, TagType fp) {
+                const uint32_t bitIdx = b * slotsPerBucket + (static_cast<uint32_t>(fp) & slotMask);
+                atomicOr(&overflowWords[bitIdx >> 5], 1u << (bitIdx & 31u));
+            };
+
+            auto tryInsertSmem = [&](uint32_t b, TagType fp) -> bool {
+                uint32_t* const bw = smemWords32 + b * words32PerBucket;
+                const uint32_t startW =
+                    min(getSlotCount(b), slotsPerBucket - 1u) / tagsPerWord32;
+                for (uint32_t step = 0; step < words32PerBucket; ++step) {
+                    const uint32_t wIdx = (startW + step) & (words32PerBucket - 1u);
+                    uint32_t expected = bw[wIdx];
+                    while (true) {
+                        uint32_t desired = expected;
+                        bool foundEmpty = false;
+                        _Pragma("unroll")
+                        for (uint32_t slot32 = 0; slot32 < tagsPerWord32; ++slot32) {
+                            const uint32_t sh = slot32 * bitsPerTag;
+                            if (((expected >> sh) & fullTagMask) == 0u) {
+                                desired = expected | (static_cast<uint32_t>(fp) << sh);
+                                foundEmpty = true;
+                                break;
+                            }
+                        }
+                        if (!foundEmpty) {
+                            break;
+                        }
+                        const uint32_t old = atomicCAS(&bw[wIdx], expected, desired);
+                        if (old == expected) {
+                            return true;
+                        }
+                        expected = old;
+                    }
+                }
+                return false;
+            };
+
+            auto runEvictBatch = [&](uint32_t waveBase, uint32_t batchCount) {
+                constexpr uint32_t lookaheadLimit = slotsPerBucket < 8u ? slotsPerBucket : 8u;
+                for (uint32_t q = threadIdx.x; q < batchCount; q += shardThreads) {
+                    const uint32_t j = evictQueue[q];
+                    const auto entry = subTags[tagBase + waveBase + j];
+                    const uint32_t b1 =
+                        static_cast<uint32_t>(entry >> Config::bitsPerTag) & shardBucketMask;
+                    const auto fp = static_cast<TagType>(entry & FilterType::fpMask);
+                    const uint32_t b2 = AltPolicy::getAlternateLocalBucket(b1, fp);
+
+                    uint32_t curBucket = (fp & 1u) == 0u ? b1 : b2;
+                    TagType curFp = fp;
+                    bool placed = false;
+
+                    for (uint32_t ev = 0; ev < Config::maxEvictions; ++ev) {
+                        uint32_t victimSlot =
+                            (static_cast<uint32_t>(curFp) + (ev + 1u) * 0x9E3779B1u) & slotMask;
+                        _Pragma("unroll")
+                        for (uint32_t k = 0; k < lookaheadLimit; ++k) {
+                            const uint32_t slot =
+                                (static_cast<uint32_t>(curFp) + k * 5u + ev) & slotMask;
+                            const TagType candFp = smemTags[curBucket * slotsPerBucket + slot];
+                            if (candFp == 0) {
+                                victimSlot = slot;
+                                break;
+                            }
+                            const uint32_t altB =
+                                AltPolicy::getAlternateLocalBucket(curBucket, candFp);
+                            if (getSlotCount(altB) < slotsPerBucket) {
+                                victimSlot = slot;
+                                break;
+                            }
+                        }
+
+                        uint32_t* const wordPtr = smemWords32 + curBucket * words32PerBucket +
+                                                  (victimSlot / tagsPerWord32);
+                        const uint32_t shift = (victimSlot % tagsPerWord32) * bitsPerTag;
+                        const uint32_t keepMask = ~(fullTagMask << shift);
+                        uint32_t expected = *wordPtr;
+                        TagType evictedFp;
+                        while (true) {
+                            evictedFp = static_cast<TagType>((expected >> shift) & fullTagMask);
+                            const uint32_t desired =
+                                (expected & keepMask) | (static_cast<uint32_t>(curFp) << shift);
+                            const uint32_t old = atomicCAS(wordPtr, expected, desired);
+                            if (old == expected) {
+                                break;
+                            }
+                            expected = old;
+                        }
+                        if (evictedFp == 0) {
+                            incSlotCount(curBucket);
+                            placed = true;
+                            break;
+                        }
+#ifdef CUCKOO_FILTER_COUNT_EVICTIONS
+                        filter->d_numEvictions->fetch_add(1, cuda::memory_order_relaxed);
+#endif
+                        markOverflowSmem(curBucket, evictedFp);
+                        const uint32_t altB =
+                            AltPolicy::getAlternateLocalBucket(curBucket, evictedFp);
+                        if (tryInsertSmem(altB, evictedFp)) {
+                            incSlotCount(altB);
+                            placed = true;
+                            break;
+                        }
+                        curBucket = altB;
+                        curFp = evictedFp;
+                    }
+
+                    if (placed) {
+                        atomicOr(&placedBits[j >> 5], 1u << (j & 31u));
+                    }
+                }
+            };
+
+            using RegionTagType = typename FilterType::RegionTagType;
+            auto placeKeyP2C = [&](uint32_t j, RegionTagType entry) -> bool {
+                const uint32_t b1 =
+                    static_cast<uint32_t>(entry >> Config::bitsPerTag) & shardBucketMask;
+                const auto fp = static_cast<TagType>(entry & FilterType::fpMask);
+                uint32_t c1 = getSlotCount(b1);
+                if (c1 < balanceThresh) {
+                    const uint32_t pos = incSlotCount(b1);
+                    if (pos < slotsPerBucket) {
+                        smemTags[b1 * slotsPerBucket + pos] = fp;
+                        return true;
+                    }
+                    c1 = slotsPerBucket;
+                }
+                const uint32_t b2 = AltPolicy::getAlternateLocalBucket(b1, fp);
+                const uint32_t c2 = getSlotCount(b2);
+                if (c2 < c1 && c2 < slotsPerBucket) {
+                    const uint32_t pos = incSlotCount(b2);
+                    if (pos < slotsPerBucket) {
+                        smemTags[b2 * slotsPerBucket + pos] = fp;
+                        markOverflowSmem(b1, fp);
+                        return true;
+                    }
+                }
+                if (c1 < slotsPerBucket) {
+                    const uint32_t pos = incSlotCount(b1);
+                    if (pos < slotsPerBucket) {
+                        smemTags[b1 * slotsPerBucket + pos] = fp;
+                        return true;
+                    }
+                }
+                if (getSlotCount(b2) < slotsPerBucket) {
+                    const uint32_t pos = incSlotCount(b2);
+                    if (pos < slotsPerBucket) {
+                        smemTags[b2 * slotsPerBucket + pos] = fp;
+                        markOverflowSmem(b1, fp);
+                        return true;
+                    }
+                }
+                markOverflowSmem(b1, fp);
+                const uint32_t qPos = atomicAdd(&evictCount, 1u);
+                if (qPos < shardMaxEvictQueue) {
+                    evictQueue[qPos] = static_cast<uint16_t>(j);
+                }
+                return false;
+            };
+
+            const uint32_t lane = threadIdx.x & 31u;
+            int32_t totalInserted = 0;
+
+            for (uint32_t waveBase = 0; waveBase < shardCount; waveBase += shardMaxWaveKeys) {
+                const uint32_t waveCount = min(shardMaxWaveKeys, shardCount - waveBase);
+                const uint32_t waveWords = SDIV(waveCount, 32u);
+                const RegionTagType* const waveTags = subTags + tagBase + waveBase;
+                const bool vecAligned =
+                    (sizeof(RegionTagType) == 4) &&
+                    ((reinterpret_cast<uintptr_t>(waveTags) & 15u) == 0u);
+
+                if (threadIdx.x == 0) {
+                    evictCount = 0u;
+                }
+                __syncthreads();
+
+                // Stage 1A: On a clean-empty shard, the first 50% of capacity lands almost
+                // entirely in primary buckets without checking b2 or overflowing.
+                const uint32_t fastEnd =
+                    (filterEmpty && waveBase == 0u) ? min(waveCount & ~31u, shardSlots / 2u) : 0u;
+                if (fastEnd > 0u) {
+                    if (vecAligned) {
+                        const uint32_t fastVecs = fastEnd / 4u;
+                        const auto* const vTags = reinterpret_cast<const uint4*>(waveTags);
+                        for (uint32_t vBase = 0; vBase < fastVecs; vBase += shardThreads) {
+                            const uint32_t v = vBase + threadIdx.x;
+                            uint32_t ok4 = 0u;
+                            if (v < fastVecs) {
+                                const uint4 q = vTags[v];
+                                const RegionTagType es[4] = {
+                                    static_cast<RegionTagType>(q.x),
+                                    static_cast<RegionTagType>(q.y),
+                                    static_cast<RegionTagType>(q.z),
+                                    static_cast<RegionTagType>(q.w),
+                                };
+                                _Pragma("unroll")
+                                for (uint32_t k = 0; k < 4u; ++k) {
+                                    const uint32_t b1 =
+                                        static_cast<uint32_t>(es[k] >> Config::bitsPerTag) &
+                                        shardBucketMask;
+                                    const auto fp =
+                                        static_cast<TagType>(es[k] & FilterType::fpMask);
+                                    const uint32_t pos = incSlotCount(b1);
+                                    if (pos < slotsPerBucket) {
+                                        smemTags[b1 * slotsPerBucket + pos] = fp;
+                                        ok4 |= 1u << k;
+                                    }
+                                }
+                            }
+                            uint32_t w32 = ok4 << ((lane & 7u) * 4u);
+                            w32 |= __shfl_xor_sync(0xffffffffu, w32, 1u);
+                            w32 |= __shfl_xor_sync(0xffffffffu, w32, 2u);
+                            w32 |= __shfl_xor_sync(0xffffffffu, w32, 4u);
+                            if ((lane & 7u) == 0u && v < fastVecs) {
+                                placedBits[(v * 4u) >> 5] = w32;
+                            }
+                        }
+                    } else {
+                        for (uint32_t j = threadIdx.x; j < fastEnd; j += shardThreads) {
+                            const auto entry = waveTags[j];
+                            const uint32_t b1 =
+                                static_cast<uint32_t>(entry >> Config::bitsPerTag) &
+                                shardBucketMask;
+                            const auto fp = static_cast<TagType>(entry & FilterType::fpMask);
+                            bool ok = false;
+                            const uint32_t pos = incSlotCount(b1);
+                            if (pos < slotsPerBucket) {
+                                smemTags[b1 * slotsPerBucket + pos] = fp;
+                                ok = true;
+                            }
+                            const uint32_t bits = __ballot_sync(0xffffffffu, ok);
+                            if (lane == 0) {
+                                placedBits[j >> 5] = bits;
+                            }
+                        }
+                    }
+                    __syncthreads();
+                }
+
+                // Stage 1B: Thresholded Power-of-Two-Choices placement balances bucket loads in
+                // SMEM and minimizes Phase 3 eviction volume.
+                const uint32_t p2cVecEnd = vecAligned ? (waveCount & ~31u) : fastEnd;
+                if (p2cVecEnd > fastEnd) {
+                    const uint32_t vStart = fastEnd / 4u;
+                    const uint32_t vEnd = p2cVecEnd / 4u;
+                    const auto* const vTags = reinterpret_cast<const uint4*>(waveTags);
+                    for (uint32_t vBase = vStart; vBase < vEnd; vBase += shardThreads) {
+                        const uint32_t v = vBase + threadIdx.x;
+                        uint32_t ok4 = 0u;
+                        if (v < vEnd) {
+                            const uint4 q = vTags[v];
+                            const RegionTagType es[4] = {
+                                static_cast<RegionTagType>(q.x),
+                                static_cast<RegionTagType>(q.y),
+                                static_cast<RegionTagType>(q.z),
+                                static_cast<RegionTagType>(q.w),
+                            };
+                            _Pragma("unroll")
+                            for (uint32_t k = 0; k < 4u; ++k) {
+                                if (placeKeyP2C(v * 4u + k, es[k])) {
+                                    ok4 |= 1u << k;
+                                }
+                            }
+                        }
+                        uint32_t w32 = ok4 << ((lane & 7u) * 4u);
+                        w32 |= __shfl_xor_sync(0xffffffffu, w32, 1u);
+                        w32 |= __shfl_xor_sync(0xffffffffu, w32, 2u);
+                        w32 |= __shfl_xor_sync(0xffffffffu, w32, 4u);
+                        if ((lane & 7u) == 0u && v < vEnd) {
+                            placedBits[(v * 4u) >> 5] = w32;
+                        }
+                    }
+                }
+                const uint32_t tailStart = p2cVecEnd;
+                const uint32_t tailPadded = waveWords * 32u;
+                for (uint32_t j = tailStart + threadIdx.x; j < tailPadded; j += shardThreads) {
+                    bool ok = false;
+                    if (j < waveCount) {
+                        ok = placeKeyP2C(j, waveTags[j]);
+                    }
+                    const uint32_t bits = __ballot_sync(0xffffffffu, ok);
+                    if (lane == 0) {
+                        placedBits[j >> 5] = bits;
+                    }
+                }
+
+                // Retry any rare Stage 1A misses in their alternate bucket.
+                const uint32_t fastWords = fastEnd / 32u;
+                for (uint32_t w = threadIdx.x; w < fastWords; w += shardThreads) {
+                    uint32_t word = placedBits[w];
+                    uint32_t unplaced = ~word;
+                    if (unplaced == 0u) {
+                        continue;
+                    }
+                    while (unplaced != 0u) {
+                        const uint32_t bit = static_cast<uint32_t>(__ffs(unplaced) - 1);
+                        unplaced &= unplaced - 1u;
+                        const uint32_t j = w * 32u + bit;
+                        const auto entry = waveTags[j];
+                        const uint32_t b1 =
+                            static_cast<uint32_t>(entry >> Config::bitsPerTag) & shardBucketMask;
+                        const auto fp = static_cast<TagType>(entry & FilterType::fpMask);
+                        markOverflowSmem(b1, fp);
+                        const uint32_t b2 = AltPolicy::getAlternateLocalBucket(b1, fp);
+                        bool ok = false;
+                        if (getSlotCount(b2) < slotsPerBucket) {
+                            const uint32_t pos = incSlotCount(b2);
+                            if (pos < slotsPerBucket) {
+                                smemTags[b2 * slotsPerBucket + pos] = fp;
+                                ok = true;
+                            }
+                        }
+                        if (ok) {
+                            word |= 1u << bit;
+                        } else {
+                            const uint32_t qPos = atomicAdd(&evictCount, 1u);
+                            if (qPos < shardMaxEvictQueue) {
+                                evictQueue[qPos] = static_cast<uint16_t>(j);
+                            }
+                        }
+                    }
+                    placedBits[w] = word;
+                }
+                __syncthreads();
+
+                clampAllSlotCounts();
+                __syncthreads();
+
+                // Phase 3: Lock-free SMEM BFS eviction.
+                const uint32_t queued = evictCount;
+                if (queued > 0u) {
+                    if (queued <= shardMaxEvictQueue) {
+                        runEvictBatch(waveBase, queued);
+                        __syncthreads();
+                    } else {
+                        for (uint32_t wStart = 0; wStart < waveWords; wStart += 64u) {
+                            if (threadIdx.x == 0) {
+                                evictCount = 0u;
+                            }
+                            __syncthreads();
+                            const uint32_t wEnd = min(waveWords, wStart + 64u);
+                            for (uint32_t w = wStart + threadIdx.x; w < wEnd; w += shardThreads) {
+                                const uint32_t rem = waveCount - w * 32u;
+                                const uint32_t validMask =
+                                    rem >= 32u ? 0xffffffffu : ((1u << rem) - 1u);
+                                uint32_t unplaced = (~placedBits[w]) & validMask;
+                                while (unplaced != 0u) {
+                                    const uint32_t bit = static_cast<uint32_t>(__ffs(unplaced) - 1);
+                                    unplaced &= unplaced - 1u;
+                                    const uint32_t qPos = atomicAdd(&evictCount, 1u);
+                                    evictQueue[qPos] = static_cast<uint16_t>(w * 32u + bit);
+                                }
+                            }
+                            __syncthreads();
+                            if (evictCount > 0u) {
+                                runEvictBatch(waveBase, evictCount);
+                                __syncthreads();
+                            }
+                        }
+                    }
+                }
+
+                for (uint32_t w = threadIdx.x; w < waveWords; w += shardThreads) {
+                    const uint32_t bits = placedBits[w];
+                    totalInserted += __popc(bits);
+                    if (subResults != nullptr) {
+                        subResults[(tagBase + waveBase) / 32u + w] = bits;
+                    }
+                }
+                __syncthreads();
+            }
+
+            // Merge overflow bits into slot MSBs and stream 64 KiB shard back to global memory.
+            // Generic over any bucketSize and bitsPerTag (8/16/32) via 128-bit SMEM loads + stores.
+            auto* const gOut = reinterpret_cast<uint4*>(globalBuckets);
+            constexpr uint32_t tagsPerVec4 = 4u * tagsPerWord32;
+            for (uint32_t v = threadIdx.x; v < 4096u; v += shardThreads) {
+                const uint32_t slotBase = v * tagsPerVec4;
+                const uint32_t ovBits =
+                    (overflowWords[slotBase >> 5] >> (slotBase & 31u)) &
+                    (tagsPerVec4 == 32u ? 0xffffffffu : ((1u << tagsPerVec4) - 1u));
+                const uint4 inV = smemRaw[v];
+                uint32_t outW[4] = {inV.x, inV.y, inV.z, inV.w};
+                _Pragma("unroll")
+                for (uint32_t k = 0; k < 4u; ++k) {
+                    uint32_t w32 = outW[k];
+                    _Pragma("unroll")
+                    for (uint32_t s32 = 0; s32 < tagsPerWord32; ++s32) {
+                        const uint32_t ovBit = (ovBits >> (k * tagsPerWord32 + s32)) & 1u;
+                        w32 |= ovBit << (s32 * bitsPerTag + bitsPerTag - 1u);
+                    }
+                    outW[k] = w32;
+                }
+                gOut[v] = make_uint4(outW[0], outW[1], outW[2], outW[3]);
+            }
+
+            const int32_t blockSum = BlockReduce(reduceStorage).Sum(totalInserted);
+            if (threadIdx.x == 0 && blockSum > 0) {
+                filter->d_numOccupied->fetch_add(blockSum, cuda::memory_order_relaxed);
+            }
+        }
+    }
+}
+
+template <typename Config>
+__global__ void __launch_bounds__(128, 4) subGatherKernel(
+    const uint16_t* subKeyRun,
+    const uint32_t* subRunSlot,
+    const uint32_t* subResults,
+    const uint32_t* regionCounts,
+    RegionLayout layout,
+    uint32_t rStart,
+    uint32_t tilesPerRegion,
+    uint32_t numSub,
+    uint32_t regionSubCap,
+    uint32_t* results
+) {
+    if (regionCounts[layout.numRegions] != 0) {
+        return;
+    }
+    const uint32_t rRel = blockIdx.x / tilesPerRegion;
+    const uint32_t tile = blockIdx.x % tilesPerRegion;
+    const uint32_t r = rStart + rRel;
+    const uint32_t count = min(regionCounts[r], layout.capacity);
+
+    constexpr uint32_t wordsPerTile = subScatterTileSize / 32u;
+    const uint32_t wStart = tile * wordsPerTile;
+    const uint32_t totalWords = SDIV(count, 32u);
+    if (wStart >= totalWords) {
+        return;
+    }
+    const uint32_t wEnd = min(totalWords, wStart + wordsPerTile);
+
+    __shared__ uint32_t runBase[32];
+    if (threadIdx.x < numSub) {
+        runBase[threadIdx.x] =
+            subRunSlot[(static_cast<size_t>(rRel) * tilesPerRegion + tile) * numSub + threadIdx.x];
+    }
+    __syncthreads();
+
+    const size_t keyBase = static_cast<size_t>(rRel) * layout.capacity;
+    const size_t subBase = static_cast<size_t>(rRel) * regionSubCap;
+    const size_t resWordBase = (static_cast<size_t>(r) * layout.capacity) / 32u;
+    const uint32_t lane = threadIdx.x & 31u;
+
+    const uint32_t tileStart = tile * subScatterTileSize;
+    const bool fullTile = (tileStart + subScatterTileSize <= count) &&
+                          ((reinterpret_cast<uintptr_t>(subKeyRun + keyBase + tileStart) & 7u) == 0u);
+    if (fullTile) {
+        const auto* const vRun = reinterpret_cast<const uint2*>(subKeyRun + keyBase + tileStart);
+        // 1024 keys = 256 uint2s -> 2 iterations across 128 threads, 4 keys per thread.
+        _Pragma("unroll")
+        for (uint32_t iter = 0; iter < 2u; ++iter) {
+            const uint32_t vIdx = iter * 128u + threadIdx.x;
+            const uint2 q = vRun[vIdx];
+            const uint32_t c[4] = {
+                q.x & 0xffffu,
+                q.x >> 16,
+                q.y & 0xffffu,
+                q.y >> 16,
+            };
+            uint32_t ok4 = 0u;
+            _Pragma("unroll")
+            for (uint32_t k = 0; k < 4u; ++k) {
+                const uint32_t pos = runBase[c[k] >> 10] + (c[k] & 0x3ffu);
+                if (((subResults[(subBase + pos) >> 5] >> (pos & 31u)) & 1u) != 0u) {
+                    ok4 |= 1u << k;
+                }
+            }
+            uint32_t w32 = ok4 << ((lane & 7u) * 4u);
+            w32 |= __shfl_xor_sync(0xffffffffu, w32, 1u);
+            w32 |= __shfl_xor_sync(0xffffffffu, w32, 2u);
+            w32 |= __shfl_xor_sync(0xffffffffu, w32, 4u);
+            if ((lane & 7u) == 0u) {
+                results[resWordBase + wStart + (vIdx >> 3)] = w32;
+            }
+        }
+        return;
+    }
+
+    for (uint32_t w = wStart + (threadIdx.x >> 5); w < wEnd; w += (blockDim.x >> 5)) {
+        const uint32_t j = w * 32u + lane;
+        bool hit = false;
+        if (j < count) {
+            const uint32_t code = subKeyRun[keyBase + j];
+            const uint32_t pos = runBase[code >> 10] + (code & 0x3ffu);
+            hit = ((subResults[(subBase + pos) >> 5] >> (pos & 31u)) & 1u) != 0;
+        }
+        const uint32_t bits = __ballot_sync(0xffffffffu, hit);
+        if (lane == 0) {
+            results[resWordBase + w] = bits;
         }
     }
 }

@@ -679,3 +679,109 @@ TEST_F(CuckooFilterTest, LargerThanL2DeletePreservesOutputOrder) {
     filter.containsMany(duplicates, remaining);
     EXPECT_EQ(thrust::count(remaining.begin(), remaining.end(), uint8_t{1}), 0);
 }
+
+namespace {
+
+template <size_t BucketSize>
+void verifySmemShardLifecycle(size_t filterBytes, double loadFraction) {
+    using TestConfig = cuckoogpu::Config<uint32_t, 16, 500, 256, BucketSize>;
+    using Filter = cuckoogpu::Filter<TestConfig>;
+    const size_t capacity = filterBytes / sizeof(uint16_t);
+    const size_t n = static_cast<size_t>(static_cast<double>(capacity) * loadFraction);
+
+    Filter filter(capacity);
+    thrust::device_vector<uint32_t> keys(n);
+    thrust::sequence(keys.begin(), keys.end(), 1u);
+    thrust::device_vector<uint8_t> output(n);
+
+    // Insert with per-key outputs to exercise both 1-stage and 2-stage subGather paths.
+    ASSERT_EQ(filter.insertMany(keys, output), n);
+    EXPECT_EQ(thrust::count(output.begin(), output.end(), uint8_t{1}), n);
+
+    filter.containsMany(keys, output);
+    EXPECT_EQ(thrust::count(output.begin(), output.end(), uint8_t{1}), n);
+
+    // Delete all inserted keys; at high load many buckets share duplicate fingerprints in the same
+    // 64-bit word, verifying cooperative removal across all 32-bit sub-words.
+    ASSERT_EQ(filter.deleteMany(keys, output), 0u);
+    EXPECT_EQ(thrust::count(output.begin(), output.end(), uint8_t{1}), n);
+    EXPECT_FLOAT_EQ(filter.loadFactor(), 0.0f);
+
+    filter.containsMany(keys, output);
+    EXPECT_EQ(thrust::count(output.begin(), output.end(), uint8_t{1}), 0u);
+}
+
+}  // namespace
+
+TEST_F(CuckooFilterTest, SmemShardsWorkAcrossBucketSizes) {
+    int device = 0;
+    int l2Bytes = 0;
+    ASSERT_EQ(cudaGetDevice(&device), cudaSuccess);
+    ASSERT_EQ(cudaDeviceGetAttribute(&l2Bytes, cudaDevAttrL2CacheSize, device), cudaSuccess);
+    size_t filterBytes = size_t{1} << 20;
+    while (filterBytes <= static_cast<size_t>(l2Bytes)) {
+        filterBytes <<= 1;
+    }
+
+    // Exercises cgTileSize = 1 (bucketSize 8), 4 (bucketSize 32), and 8 (bucketSize 64).
+    verifySmemShardLifecycle<8>(filterBytes, 0.80);
+    verifySmemShardLifecycle<32>(filterBytes, 0.90);
+    verifySmemShardLifecycle<64>(filterBytes, 0.90);
+}
+
+TEST_F(CuckooFilterTest, TwoStageSmemShardsInsertWithOutputsAndDelete) {
+    // 128 MiB filter forces 2048 64 KiB shards (2-stage L2 wave sub-scatter + sub-gather).
+    constexpr size_t filterBytes = size_t{128} << 20;
+    verifySmemShardLifecycle<16>(filterBytes, 0.90);
+}
+
+TEST_F(CuckooFilterTest, DirectShardScatterInsertAndDuplicateDelete) {
+    // Output-free insertMany and deleteMany on a 128 MiB (2048-shard) filter with 64-bit keys
+    // and an odd batch size exercises directShardScatterKernel's vectorized and tail paths.
+    {
+        using Config64 = cuckoogpu::Config<uint64_t, 16, 500, 256, 16>;
+        constexpr size_t capacity = size_t{1} << 26;
+        const size_t n = (capacity / 2) + 17;  // Odd count to exercise non-vector tail
+        cuckoogpu::Filter<Config64> filter(capacity);
+
+        thrust::device_vector<uint64_t> keys(n);
+        thrust::sequence(keys.begin(), keys.end(), uint64_t{1});
+        ASSERT_EQ(filter.insertMany(keys.data().get(), n), n);
+
+        thrust::device_vector<uint8_t> found(n);
+        filter.containsMany(keys, found);
+        EXPECT_EQ(thrust::count(found.begin(), found.end(), uint8_t{1}), n);
+
+        ASSERT_EQ(filter.deleteMany(keys.data().get(), n), 0u);
+        filter.containsMany(keys, found);
+        EXPECT_EQ(thrust::count(found.begin(), found.end(), uint8_t{1}), 0u);
+    }
+
+    // Concurrent deletion of identical duplicate keys in 64 KiB SMEM shards must claim each slot
+    // at most once and report exact per-key deletion counts.
+    {
+        using Config32 = cuckoogpu::Config<uint32_t, 16, 500, 256, 16>;
+        constexpr size_t capacity = size_t{1} << 21;  // 4 MiB = 64 shards
+        constexpr size_t uniqueCount = 200'000;
+        cuckoogpu::Filter<Config32> filter(capacity);
+
+        std::vector<uint32_t> hTriple(uniqueCount * 3);
+        for (size_t i = 0; i < hTriple.size(); ++i) {
+            hTriple[i] = static_cast<uint32_t>((i % uniqueCount) + 1u);
+        }
+        thrust::device_vector<uint32_t> tripleKeys(hTriple.begin(), hTriple.end());
+        ASSERT_EQ(filter.insertMany(tripleKeys), uniqueCount * 3);
+
+        // Delete two copies of every key concurrently (many lanes race on the exact same slot).
+        thrust::device_vector<uint32_t> doubleKeys(
+            hTriple.begin(), hTriple.begin() + uniqueCount * 2
+        );
+        thrust::device_vector<uint8_t> out(uniqueCount * 2);
+        ASSERT_EQ(filter.deleteMany(doubleKeys, out), uniqueCount);
+        EXPECT_EQ(thrust::count(out.begin(), out.end(), uint8_t{1}), uniqueCount * 2);
+
+        // Delete two more copies: exactly one copy per key remains, so half must succeed.
+        ASSERT_EQ(filter.deleteMany(doubleKeys, out), 0u);
+        EXPECT_EQ(thrust::count(out.begin(), out.end(), uint8_t{1}), uniqueCount);
+    }
+}

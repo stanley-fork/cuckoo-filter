@@ -1,5 +1,6 @@
 #pragma once
 
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cuda/std/tuple>
@@ -44,8 +45,8 @@ struct XorAltBucketPolicy {
      * @param numBuckets Number of buckets in the filter
      * @return A tuple of (bucket1, bucket2, fingerprintForBucket1, fingerprintForBucket2)
      */
-    static __host__ __device__ cuda::std::tuple<size_t, size_t, TagType, TagType>
-    getCandidateBucketsAndFPs(const KeyType& key, size_t numBuckets) {
+    static __host__ __device__ cuda::std::tuple<size_t, TagType>
+    getPrimaryBucketAndFP(const KeyType& key, size_t numBuckets) {
         const uint64_t h = hash64(key);
 
         // Upper 32 bits for the fingerprint
@@ -54,20 +55,38 @@ struct XorAltBucketPolicy {
 
         const auto fp = TagType(masked == 0 ? 1 : masked);
 
-        // Lower 32 bits for the bucket indices
+        // Lower 32 bits for the bucket index
         const uint32_t h_bucket = h & 0xFFFFFFFF;
         const size_t i1 = h_bucket & (numBuckets - 1);
+
+        return {i1, fp};
+    }
+
+    static __host__ __device__ cuda::std::tuple<size_t, size_t, TagType, TagType>
+    getCandidateBucketsAndFPs(const KeyType& key, size_t numBuckets) {
+        auto [i1, fp] = getPrimaryBucketAndFP(key, numBuckets);
         const size_t i2 = getAlternateBucket(i1, fp, numBuckets);
 
         return {i1, i2, fp, fp};
     }
 
-    /// The XOR offset only touches the low bits of the bucket index, so both candidate buckets lie
-    /// in the same aligned block of 2^16 buckets. That keeps every access of a key (and of each
-    /// eviction step) inside one small region of the table, which region-partitioned batches
-    /// can serve from L2. A block still holds 2^16 * bucketSize slots, so per-block load stays
-    /// tightly concentrated around the global load factor.
-    static constexpr size_t altBucketBits = 16;
+    /// For filters larger than 2^15 buckets, the XOR offset only touches the low `altBucketBits`
+    /// of the bucket index so both candidate buckets and every eviction step stay inside one
+    /// 64 KiB shared-memory shard (e.g. 2^11 = 2,048 buckets for 32-byte buckets, 2^10 for 64 B,
+    /// 2^12 for 16 B). Smaller filters keep full-width XOR so tiny near-100%-load filters see
+    /// zero shard variance.
+    static constexpr size_t localShardBytes = 65536;
+    static constexpr size_t bucketBytes = bucketSize * sizeof(TagType);
+    static constexpr size_t localShardBuckets =
+        (bucketBytes > 0 && localShardBytes >= bucketBytes)
+            ? (localShardBytes / bucketBytes)
+            : 1;
+    static constexpr bool supportsSmemShards =
+        detail::powerOfTwo(localShardBuckets) && localShardBuckets >= 256 &&
+        (localShardBuckets * bucketBytes == localShardBytes);
+    static constexpr size_t altBucketBits =
+        supportsSmemShards ? static_cast<size_t>(std::countr_zero(localShardBuckets)) : 16;
+    static constexpr size_t shardThresholdBuckets = size_t{1} << 15;
 
     /**
      * @brief Computes the alternate bucket index using XOR.
@@ -79,8 +98,22 @@ struct XorAltBucketPolicy {
      */
     static __host__ __device__ size_t
     getAlternateBucket(size_t bucket, TagType fp, size_t numBuckets) {
-        constexpr size_t altMask = (size_t{1} << altBucketBits) - 1;
-        return bucket ^ (hash64(fp) & (numBuckets - 1) & altMask);
+        uint32_t h = static_cast<uint32_t>(fp) * 0x9E3779B1u;
+        h ^= h >> 16;
+        const size_t capMask = (supportsSmemShards && numBuckets > shardThresholdBuckets)
+                                   ? (localShardBuckets - 1)
+                                   : (numBuckets - 1);
+        const size_t offset = (static_cast<size_t>(h) | size_t{1}) & capMask;
+        return bucket ^ offset;
+    }
+
+    /// Fast shard-local alternate bucket index when bucket is already in [0, localShardBuckets).
+    static __device__ __forceinline__ uint32_t
+    getAlternateLocalBucket(uint32_t localBucket, TagType fp) {
+        uint32_t h = static_cast<uint32_t>(fp) * 0x9E3779B1u;
+        h ^= h >> 16;
+        const uint32_t offset = (h | 1u) & static_cast<uint32_t>(localShardBuckets - 1);
+        return localBucket ^ offset;
     }
 
     /**
@@ -108,6 +141,8 @@ struct AddSubAltBucketPolicy {
     static constexpr size_t fpMask = (1ULL << bitsPerTag) - 1;
 
     static constexpr bool usesChoiceBit = false;
+    static constexpr bool supportsSmemShards = false;
+    static constexpr size_t localShardBuckets = 0;
 
     static constexpr char name[] = "AddSubAltBucketPolicy";
 
@@ -133,8 +168,8 @@ struct AddSubAltBucketPolicy {
      * @param numBuckets Total number of buckets (should be even for proper block division)
      * @return A tuple of (bucket1, bucket2, fingerprintForBucket1, fingerprintForBucket2)
      */
-    static __host__ __device__ cuda::std::tuple<size_t, size_t, TagType, TagType>
-    getCandidateBucketsAndFPs(const KeyType& key, size_t numBuckets) {
+    static __host__ __device__ cuda::std::tuple<size_t, TagType>
+    getPrimaryBucketAndFP(const KeyType& key, size_t numBuckets) {
         const uint64_t h = hash64(key);
 
         // Upper 32 bits for the fingerprint
@@ -147,6 +182,12 @@ struct AddSubAltBucketPolicy {
         const size_t bucketsPerBlock = numBuckets / 2;
 
         const size_t i1 = h_bucket % bucketsPerBlock;
+        return {i1, fp};
+    }
+
+    static __host__ __device__ cuda::std::tuple<size_t, size_t, TagType, TagType>
+    getCandidateBucketsAndFPs(const KeyType& key, size_t numBuckets) {
+        auto [i1, fp] = getPrimaryBucketAndFP(key, numBuckets);
         const size_t i2 = getAlternateBucket(i1, fp, numBuckets);
 
         return {i1, i2, fp, fp};
@@ -216,6 +257,8 @@ struct OffsetAltBucketPolicy {
     static constexpr size_t fpMask = (1ULL << bitsPerTag) - 1;
 
     static constexpr bool usesChoiceBit = true;
+    static constexpr bool supportsSmemShards = false;
+    static constexpr size_t localShardBuckets = 0;
 
     static constexpr char name[] = "OffsetAltBucketPolicy";
 
@@ -272,8 +315,8 @@ struct OffsetAltBucketPolicy {
      * @param numBuckets Number of buckets in the filter
      * @return A tuple of (bucket1, bucket2, fingerprintForBucket1, fingerprintForBucket2)
      */
-    static __host__ __device__ cuda::std::tuple<size_t, size_t, TagType, TagType>
-    getCandidateBucketsAndFPs(const KeyType& key, size_t numBuckets) {
+    static __host__ __device__ cuda::std::tuple<size_t, TagType>
+    getPrimaryBucketAndFP(const KeyType& key, size_t numBuckets) {
         const uint64_t h = hash64(key);
 
         // Upper 32 bits for the fingerprint (use bitsPerTag-1 bits)
@@ -282,17 +325,19 @@ struct OffsetAltBucketPolicy {
         // Ensure non-zero (0 is reserved for empty)
         const TagType pureFp = TagType(masked == 0 ? 1 : masked);
 
-        // Create both fingerprint variants (choice=0 and choice=1)
         const TagType fp1 = setChoiceBit(pureFp, 0);
-        const TagType fp2 = setChoiceBit(pureFp, 1);
 
         // Lower 32 bits for the bucket index
         const uint32_t h_bucket = h & 0xFFFFFFFF;
         const size_t i1 = h_bucket % numBuckets;
 
-        // Compute i2 using the fingerprint offset
-        const size_t offset = computeOffset(pureFp, numBuckets);
-        const size_t i2 = (i1 + offset) % numBuckets;
+        return {i1, fp1};
+    }
+
+    static __host__ __device__ cuda::std::tuple<size_t, size_t, TagType, TagType>
+    getCandidateBucketsAndFPs(const KeyType& key, size_t numBuckets) {
+        auto [i1, fp1] = getPrimaryBucketAndFP(key, numBuckets);
+        auto [i2, fp2] = getAlternateBucketWithNewFp(i1, fp1, numBuckets);
 
         return {i1, i2, fp1, fp2};
     }
