@@ -672,6 +672,23 @@ struct Filter {
                 constexpr size_t alignMask = wordsPerLoad128 - 1;
                 const size_t startAlignedIdx = startWordIdx & ~alignMask;
 
+                if constexpr (wordCount == 2 * wordsPerLoad128) {
+                    // A 32-byte bucket is one sector, so issue both halves together: a
+                    // fingerprint in the half probed second then costs no extra round trip.
+                    WordType first[wordsPerLoad128];
+                    WordType second[wordsPerLoad128];
+                    load128Bit(startAlignedIdx, first);
+                    load128Bit(startAlignedIdx ^ wordsPerLoad128, second);
+                    // `|`, not `||`: a short-circuit lets the compiler sink the second load back
+                    // behind the first check.
+                    if (checkWords(first, replicatedTag) | checkWords(second, replicatedTag)) {
+                        return true;
+                    }
+                    // The tag's overflow bit sits in its start word, which `first` holds.
+                    noteOverflow(first, startAlignedIdx, tag, overflow);
+                    return false;
+                }
+
                 WordType loaded[wordsPerLoad128];
                 for (size_t i = 0; i < wordCount / wordsPerLoad128; i++) {
                     const size_t idx = (startAlignedIdx + i * wordsPerLoad128) & (wordCount - 1);
