@@ -10,6 +10,7 @@
 #include <cuckoogpu/helpers.cuh>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 #include <map>
 #include <string>
 #include <tuple>

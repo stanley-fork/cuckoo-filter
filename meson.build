@@ -21,8 +21,12 @@ cuda_args = [
     '-gencode=arch=compute_75,code=compute_75',
 ]
 
+# Every target builds against the pinned CCCL instead of the release the CUDA Toolkit ships.
+cccl_dep = subproject('cccl').get_variable('cccl_dep')
+
 cuckoogpu_dep = declare_dependency(
     include_directories: include_directories('include'),
+    dependencies: [cccl_dep],
 )
 
 gossip_dep = subproject('gossip').get_variable('gossip_dep')

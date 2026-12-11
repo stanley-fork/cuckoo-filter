@@ -12,6 +12,7 @@
 #include <cuckoogpu/CuckooFilter.cuh>
 #include <cuckoogpu/helpers.cuh>
 #include <fstream>
+#include <iostream>
 
 #include "benchmark_common.cuh"
 #include "benchmark_gqf_common.cuh"

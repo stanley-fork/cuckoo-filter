@@ -73,6 +73,8 @@ Cuckoo-GPU is compared against:
 - C++20 compatible compiler
 - Meson build system (>= 1.3.0)
 
+Meson fetches the pinned CCCL 3.7.0 and builds every target against it. The benchmarks also fetch CMake-based dependencies, so they need CMake.
+
 ## Building
 
 ```bash
